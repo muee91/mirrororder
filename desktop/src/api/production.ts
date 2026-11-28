@@ -164,6 +164,7 @@ export interface IdentityRow {
   average_confidence: number;
   example_group_id: string;
   confirmed: boolean;
+  disposition?: "active" | "extra" | "ignored" | string;
   created_at: string;
   updated_at: string;
   example?: Record<string, unknown> | null;
@@ -172,6 +173,47 @@ export interface IdentityRow {
   suggested_role_name?: string;
   suggested_role_confidence?: number;
   suggested_role_source?: string;
+}
+
+export interface CastAlbumPhoto {
+  photo_id: string;
+  source_kind: string;
+  embedding_status: string;
+  created_at: string;
+}
+
+export interface CastAlbumRole {
+  role_id: string;
+  role_name: string;
+  actor_name: string;
+  notes: string;
+  created_at: string;
+  updated_at: string;
+  photos: CastAlbumPhoto[];
+}
+
+export interface CastAlbumPayload {
+  contract: string;
+  project_id: string;
+  roles: CastAlbumRole[];
+  script_characters?: string[];
+}
+
+export interface CastAlbumMatchSuggestion {
+  identity_id: string;
+  role_name: string;
+  actor_name: string;
+  confidence: number;
+  photo_id: string;
+  confirmed: boolean;
+}
+
+export interface CastAlbumMatchPayload {
+  contract: string;
+  project_id: string;
+  album_roles_with_embeddings: number;
+  total_face_identities: number;
+  suggestions: CastAlbumMatchSuggestion[];
 }
 
 export interface IdentityListPayload {
@@ -432,6 +474,8 @@ export interface WaveformPayload {
   samples: number;
   requested_samples: number;
   sample_rate: number;
+  channel?: "mix" | number;
+  channel_count?: number;
   duration?: number;
   decode_timeout_seconds?: number;
   peaks: number[];
@@ -452,7 +496,9 @@ export interface WaveformBuildPayload {
   };
 }
 
-const REQUEST_TIMEOUT_MS = 10_000;
+const REQUEST_TIMEOUT_MS = 30_000;
+const ASSISTANT_READ_TIMEOUT_MS = 30_000;
+const ASSISTANT_LLM_TIMEOUT_MS = 65_000;
 
 async function decodeError(response: Response): Promise<string> {
   try {
@@ -481,13 +527,13 @@ async function requestJson<T>(baseUrl: string, path: string, init?: RequestInit,
   } catch (error) {
     if (error instanceof HostConnectionError) throw error;
     const message = error instanceof Error ? error.message : String(error);
-    throw new HostConnectionError(`Desktop Production API 请求失败：${message}`, { cause: error });
+    throw new HostConnectionError(`读取项目数据失败：${message}`, { cause: error });
   }
 }
 
 function projectPath(projectId: string): string {
   const value = projectId.trim();
-  if (!value) throw new HostConnectionError("Production API 需要 project_id");
+  if (!value) throw new HostConnectionError("读取项目数据需要 project_id");
   return `/api/v1/projects/${encodeURIComponent(value)}`;
 }
 
@@ -516,7 +562,7 @@ export class ProductionClient {
   constructor(baseUrl: string) {
     this.baseUrl = baseUrl.trim().replace(/\/+$/, "");
     if (!/^https?:\/\//i.test(this.baseUrl)) {
-      throw new HostConnectionError("Production API Host 地址无效");
+      throw new HostConnectionError("本机服务地址无效");
     }
   }
 
@@ -569,7 +615,13 @@ export class ProductionClient {
 
   async confirmIdentity(
     projectId: string,
-    write: { identityId: string; label: string; roleName: string },
+    write: {
+      identityId: string;
+      label: string;
+      roleName: string;
+      disposition?: "active" | "extra" | "ignored";
+      mergeSameRole?: boolean;
+    },
   ): Promise<IdentityRow> {
     const identityId = write.identityId.trim();
     if (!identityId) throw new HostConnectionError("确认身份需要 identity_id");
@@ -582,10 +634,147 @@ export class ProductionClient {
           identity_id: identityId,
           label: write.label.trim(),
           role_name: write.roleName.trim(),
+          ...(write.disposition ? { disposition: write.disposition } : {}),
+          ...(write.mergeSameRole ? { merge_same_role: true } : {}),
         }),
       },
     );
     return response.identity;
+  }
+
+  async batchIdentityDisposition(
+    projectId: string,
+    write: { identityIds: string[]; disposition: "active" | "extra" | "ignored"; roleName?: string },
+  ): Promise<IdentityRow[]> {
+    const response = await requestJson<{ identities: IdentityRow[] }>(
+      this.baseUrl,
+      `${projectPath(projectId)}/identities/batch-disposition`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          identity_ids: write.identityIds,
+          disposition: write.disposition,
+          role_name: (write.roleName ?? "").trim(),
+        }),
+      },
+    );
+    return response.identities;
+  }
+
+  async setIdentityCover(
+    projectId: string,
+    identityId: string,
+    sampleIndex: number,
+  ): Promise<IdentityRow> {
+    const response = await requestJson<{ identity: IdentityRow }>(
+      this.baseUrl,
+      `${projectPath(projectId)}/identities/set-cover`,
+      {
+        method: "POST",
+        body: JSON.stringify({ identity_id: identityId, sample_index: sampleIndex }),
+      },
+    );
+    return response.identity;
+  }
+
+  recropIdentityPortraits(
+    projectId: string,
+  ): Promise<{
+    updated_identities: number;
+    updated_crops: number;
+    skipped: number;
+    monochrome_identities?: number;
+    blurry_identities?: number;
+  }> {
+    return requestJson(
+      this.baseUrl,
+      `${projectPath(projectId)}/identities/recrop-portraits`,
+      { method: "POST", body: JSON.stringify({}) },
+    );
+  }
+
+  identityPortraitUrl(projectId: string, identityId: string, sample = 0): string {
+    const base = this.baseUrl.replace(/\/+$/, "");
+    const suffix = sample > 0 ? `?sample=${sample}` : "";
+    return `${base}${projectPath(projectId)}/identities/${encodeURIComponent(identityId)}/portrait${suffix}`;
+  }
+
+  castAlbumPhotoUrl(projectId: string, photoId: string): string {
+    const base = this.baseUrl.replace(/\/+$/, "");
+    return `${base}${projectPath(projectId)}/cast-album/photos/${encodeURIComponent(photoId)}`;
+  }
+
+  castAlbum(projectId: string): Promise<CastAlbumPayload> {
+    return requestJson<CastAlbumPayload>(this.baseUrl, `${projectPath(projectId)}/cast-album`);
+  }
+
+  async upsertCastAlbumRole(
+    projectId: string,
+    write: { roleName: string; actorName?: string; notes?: string },
+  ): Promise<CastAlbumRole> {
+    const response = await requestJson<{ role: CastAlbumRole }>(
+      this.baseUrl,
+      `${projectPath(projectId)}/cast-album/roles`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          role_name: write.roleName.trim(),
+          actor_name: (write.actorName ?? "").trim(),
+          notes: (write.notes ?? "").trim(),
+        }),
+      },
+    );
+    return response.role;
+  }
+
+  async deleteCastAlbumRole(projectId: string, roleId: string): Promise<void> {
+    await requestJson(
+      this.baseUrl,
+      `${projectPath(projectId)}/cast-album/roles/delete`,
+      {
+        method: "POST",
+        body: JSON.stringify({ role_id: roleId }),
+      },
+    );
+  }
+
+  async addCastAlbumPhoto(
+    projectId: string,
+    write: { roleName: string; actorName?: string; imageBase64?: string; sourceIdentityId?: string },
+  ): Promise<CastAlbumRole> {
+    const response = await requestJson<{ role: CastAlbumRole }>(
+      this.baseUrl,
+      `${projectPath(projectId)}/cast-album/photos`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          role_name: write.roleName.trim(),
+          actor_name: (write.actorName ?? "").trim(),
+          image_base64: write.imageBase64 ?? "",
+          source_identity_id: write.sourceIdentityId ?? "",
+        }),
+      },
+    );
+    return response.role;
+  }
+
+  async deleteCastAlbumPhoto(projectId: string, photoId: string): Promise<void> {
+    await requestJson(
+      this.baseUrl,
+      `${projectPath(projectId)}/cast-album/photos/delete`,
+      {
+        method: "POST",
+        body: JSON.stringify({ photo_id: photoId }),
+      },
+    );
+  }
+
+  matchCastAlbum(projectId: string): Promise<CastAlbumMatchPayload> {
+    return requestJson<CastAlbumMatchPayload>(
+      this.baseUrl,
+      `${projectPath(projectId)}/cast-album/match`,
+      { method: "POST", body: JSON.stringify({}) },
+    );
   }
 
   async mergeSuggestions(projectId: string): Promise<IdentityMergeSuggestions> {
@@ -618,19 +807,46 @@ export class ProductionClient {
     return response.identity;
   }
 
+  async detachIdentityTake(
+    projectId: string,
+    write: { identityId: string; groupId: string },
+  ): Promise<{ source_identity: IdentityRow; detached_identity: IdentityRow }> {
+    const identityId = write.identityId.trim();
+    const groupId = write.groupId.trim();
+    if (!identityId || !groupId) throw new HostConnectionError("拆出 Take 需要 identity_id 和 group_id");
+    return requestJson<{ source_identity: IdentityRow; detached_identity: IdentityRow }>(
+      this.baseUrl,
+      `${projectPath(projectId)}/identities/detach-take`,
+      {
+        method: "POST",
+        body: JSON.stringify({ identity_id: identityId, group_id: groupId }),
+      },
+    );
+  }
+
+  reclusterFaceIdentities(
+    projectId: string,
+  ): Promise<{ changed: number; confirmed_anchors: number }> {
+    return requestJson<{ changed: number; confirmed_anchors: number }>(
+      this.baseUrl,
+      `${projectPath(projectId)}/identities/recluster-faces`,
+      { method: "POST", body: JSON.stringify({}) },
+    );
+  }
+
   assistant(projectId: string): Promise<AssistantStatus> {
-    return requestJson<AssistantStatus>(this.baseUrl, `${projectPath(projectId)}/assistant`);
+    return requestJson<AssistantStatus>(this.baseUrl, `${projectPath(projectId)}/assistant`, undefined, ASSISTANT_READ_TIMEOUT_MS);
   }
 
   clearAssistant(projectId: string): Promise<AssistantStatus> {
-    return requestJson<AssistantStatus>(this.baseUrl, `${projectPath(projectId)}/assistant/clear`, { method: "POST" });
+    return requestJson<AssistantStatus>(this.baseUrl, `${projectPath(projectId)}/assistant/clear`, { method: "POST" }, ASSISTANT_READ_TIMEOUT_MS);
   }
 
   cycleAssistant(projectId: string, forcePlan = false): Promise<AssistantStatus> {
     return requestJson<AssistantStatus>(this.baseUrl, `${projectPath(projectId)}/assistant/cycle`, {
       method: "POST",
       body: JSON.stringify({ force_plan: forcePlan }),
-    });
+    }, ASSISTANT_LLM_TIMEOUT_MS);
   }
 
   messageAssistant(projectId: string, message: string, context?: AssistantQuestionContext): Promise<AssistantAnswer> {
@@ -639,7 +855,7 @@ export class ProductionClient {
     return requestJson<AssistantAnswer>(this.baseUrl, `${projectPath(projectId)}/assistant/message`, {
       method: "POST",
       body: JSON.stringify({ message: value, context }),
-    });
+    }, ASSISTANT_LLM_TIMEOUT_MS);
   }
 
   roughCutPlan(projectId: string, filter?: { episode?: number; sceneId?: string }): Promise<RoughCutPlan> {
@@ -656,26 +872,28 @@ export class ProductionClient {
     );
   }
 
-  waveform(projectId: string, clipId: string, samples = 512): Promise<WaveformPayload> {
+  waveform(projectId: string, clipId: string, samples = 512, channel?: "mix" | number): Promise<WaveformPayload> {
     const value = clipId.trim();
     if (!value) throw new HostConnectionError("waveform 需要 clip_id");
     const boundedSamples = waveformSamples(samples);
+    const chQuery = channel !== undefined ? `&channel=${encodeURIComponent(String(channel))}` : "";
     return requestJson<WaveformPayload>(
       this.baseUrl,
-      `${projectPath(projectId)}/waveform/${encodeURIComponent(value)}?samples=${boundedSamples}`,
+      `${projectPath(projectId)}/waveform/${encodeURIComponent(value)}?samples=${boundedSamples}${chQuery}`,
     );
   }
 
-  buildWaveform(projectId: string, clipId: string, samples = 512): Promise<WaveformBuildPayload> {
+  buildWaveform(projectId: string, clipId: string, samples = 512, channel?: "mix" | number): Promise<WaveformBuildPayload> {
     const value = clipId.trim();
     if (!value) throw new HostConnectionError("生成 waveform 需要 clip_id");
     const boundedSamples = waveformSamples(samples);
+    const body = channel !== undefined ? { samples: boundedSamples, channel } : { samples: boundedSamples };
     return requestJson<WaveformBuildPayload>(
       this.baseUrl,
       `${projectPath(projectId)}/waveform/${encodeURIComponent(value)}`,
       {
         method: "POST",
-        body: JSON.stringify({ samples: boundedSamples }),
+        body: JSON.stringify(body),
       },
     );
   }

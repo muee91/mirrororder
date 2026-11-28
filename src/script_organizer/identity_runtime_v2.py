@@ -27,28 +27,28 @@ class ModelArtifact:
 
 
 FACE_DETECTOR = ModelArtifact(
-    name="OpenCV YuNet",
-    filename="face_detection_yunet_2023mar.onnx",
+    name="SCRFD-10G",
+    filename="det_10g.onnx",
     url=(
-        "https://huggingface.co/opencv/face_detection_yunet/resolve/main/"
-        "face_detection_yunet_2023mar.onnx?download=true"
+        "https://huggingface.co/public-data/insightface/resolve/main/"
+        "models/buffalo_l/det_10g.onnx"
     ),
-    sha256="8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
-    size_bytes=232589,
+    sha256="5838f7fe053675b1c7a08b633df49e7af5495cee0493c7dcf6697200b85b5b91",
+    size_bytes=16923827,
     license="MIT",
-    source="opencv/face_detection_yunet",
+    source="public-data/insightface (buffalo_l/det_10g.onnx)",
 )
 FACE_RECOGNIZER = ModelArtifact(
-    name="OpenCV SFace",
-    filename="face_recognition_sface_2021dec.onnx",
+    name="ArcFace WebFace600K R50",
+    filename="w600k_r50.onnx",
     url=(
-        "https://huggingface.co/opencv/face_recognition_sface/resolve/main/"
-        "face_recognition_sface_2021dec.onnx?download=true"
+        "https://huggingface.co/public-data/insightface/resolve/main/"
+        "models/buffalo_l/w600k_r50.onnx"
     ),
-    sha256="0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79",
-    size_bytes=38696353,
-    license="Apache-2.0",
-    source="opencv/face_recognition_sface",
+    sha256="4c06341c33c2ca1f86781dab0e829f88ad5b64be9fba56e56bc9ebdefc619e43",
+    size_bytes=174383860,
+    license="MIT",
+    source="public-data/insightface (buffalo_l/w600k_r50.onnx)",
 )
 SPEAKER_SEGMENTER = ModelArtifact(
     name="Pyannote Segmentation 3.0 ONNX",

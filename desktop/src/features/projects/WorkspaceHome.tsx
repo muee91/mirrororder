@@ -79,7 +79,7 @@ export function WorkspaceHome({
             <span aria-hidden="true">›</span>
           </button>
           <div className="workspace-home-flow">
-            <span>场记</span><i>→</i><span>素材</span><i>→</i><span>人物</span><i>→</i><span>审阅</span>
+            <span>同步</span><i>→</i><span>场记</span><i>→</i><span>剧本</span><i>→</i><span>审阅</span>
           </div>
         </section>
       </div>

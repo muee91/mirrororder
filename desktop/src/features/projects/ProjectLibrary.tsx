@@ -15,6 +15,8 @@ interface Props {
   workspace: WorkspacePayload;
   workspacePath?: string;
   activities?: Record<string, ProjectActivitySummary>;
+  statusRunningCount?: number;
+  statusAttentionCount?: number;
   selectedProjectId: string | null;
   primaryActive?: "home" | "projects" | "status" | "settings" | "team" | null;
   activeProjectPage?: ProductionPage | null;
@@ -60,6 +62,8 @@ export function ProjectLibrary({
   workspace,
   workspacePath = "",
   activities = {},
+  statusRunningCount,
+  statusAttentionCount,
   selectedProjectId,
   primaryActive = null,
   activeProjectPage = null,
@@ -89,8 +93,8 @@ export function ProjectLibrary({
     const presentation = projectPresentation(project, activity);
     return `${project.name || project.project_id} · ${presentation.statusLabel}`;
   });
-  const runningCount = Object.values(activities).filter((activity) => activity.state === "active").length;
-  const failedCount = workspace.projects.filter((project) => {
+  const projectRunningCount = Object.values(activities).filter((activity) => activity.state === "active").length;
+  const projectFailedCount = workspace.projects.filter((project) => {
     const error = typeof project.error === "string" ? project.error.trim() : project.error;
     const errors = project.errors;
     const hasErrors = Array.isArray(errors)
@@ -98,7 +102,12 @@ export function ProjectLibrary({
       : Boolean(errors && typeof errors === "object" ? Object.keys(errors).length : errors);
     return Boolean(error || hasErrors);
   }).length;
+  const runningCount = statusRunningCount ?? projectRunningCount;
+  const failedCount = (statusAttentionCount ?? 0) + projectFailedCount;
   const statusCount = runningCount + failedCount;
+  const statusTooltip = statusCount > 0
+    ? `${runningCount ? `${runningCount} 个任务进行中` : ""}${failedCount ? `${runningCount ? " · " : ""}${failedCount} 个事项需处理` : ""}`
+    : "查看后台同步、转写与导出任务";
 
   useEffect(() => {
     if (!menu) return;
@@ -172,10 +181,10 @@ export function ProjectLibrary({
       <div className="project-sidebar-spacer" />
 
       <nav className="project-system-nav" aria-label="系统导航">
-        <button type="button" className={`${primaryActive === "status" ? "is-active " : ""}${statusCount > 0 ? "has-activity" : "is-idle"}`} aria-current={primaryActive === "status" ? "page" : undefined} data-tauri-drag-region="no-drag" onClick={onOpenStatusCenter} title="查看后台同步、转写与导出任务">
+        <button type="button" className={`${primaryActive === "status" ? "is-active " : ""}${statusCount > 0 ? "has-activity" : "is-idle"}`} aria-current={primaryActive === "status" ? "page" : undefined} data-tauri-drag-region="no-drag" onClick={onOpenStatusCenter} title={statusTooltip}>
           <StudioIcon name="activity" size={16} className="project-nav-icon" />
           <span>状态</span>
-          {statusCount > 0 ? <small className={`project-system-badge${failedCount > 0 ? " is-error" : ""}`} aria-label={`${runningCount ? `${runningCount} 个任务运行中` : ""}${failedCount ? `${runningCount ? "，" : ""}${failedCount} 个项目需处理` : ""}`}><span className="project-activity-spinner" aria-hidden="true" />{statusCount}</small> : null}
+          {statusCount > 0 ? <small className={`project-system-badge${runningCount > 0 ? " is-running" : failedCount > 0 ? " is-error" : ""}`} aria-label={`${runningCount ? `${runningCount} 个任务运行中` : ""}${failedCount ? `${runningCount ? "，" : ""}${failedCount} 个事项需处理` : ""}`}><span className="project-activity-spinner" aria-hidden="true" />{statusCount}</small> : null}
         </button>
         <button type="button" className={primaryActive === "settings" ? "is-active" : ""} aria-current={primaryActive === "settings" ? "page" : undefined} data-tauri-drag-region="no-drag" onClick={onOpenSettings} title="外观主题、本机模型与协作设置">
           <StudioIcon name="settings" size={16} className="project-nav-icon" />

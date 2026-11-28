@@ -455,7 +455,9 @@ def install_desktop_runtime() -> None:
                                 raise web_server.ApiError(web_server.HTTPStatus.CONFLICT, "当前项目有同步或扫描任务，请结束后再更改素材目录")
                             project.reload_if_changed()
                             summary = _media_summary(current, project)
-                            if not project.config.is_media_directory or not summary.get("pending_analysis"):
+                            if not project.config.is_media_directory or (
+                                action == "replace_source_roots" and not summary.get("pending_analysis")
+                            ):
                                 raise web_server.ApiError(web_server.HTTPStatus.CONFLICT, "项目已有媒体身份，请通过内容校验重新连接")
                             roots = _normalize_roots(payload.get("roots"))
                             if action == "add_source_roots":

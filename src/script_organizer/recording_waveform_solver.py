@@ -8,6 +8,7 @@ from time import monotonic
 from typing import Any
 
 import numpy as np
+from scipy.fft import irfft, next_fast_len, rfft, rfftfreq
 from scipy.signal import correlate
 
 
@@ -262,3 +263,189 @@ def solve_long_recording(
             "timeline_start_samples": target, "timeline_start_seconds": [seconds.numerator, seconds.denominator],
             "recording_samples": original_sample_count, "anchor_count": len(evidence),
             "observed_offset_spread_samples": max(estimates) - min(estimates), "evidence": evidence}
+
+
+def _gcc_phat_match(
+    search: np.ndarray,
+    pattern: np.ndarray,
+    sample_rate: int,
+    *,
+    beta: float = 0.85,
+    low_hz: float = 250.0,
+    high_hz: float = 3400.0,
+) -> tuple[int, float] | None:
+    """Speech-band regularized GCC-PHAT search for ``pattern`` inside ``search``.
+
+    Returns ``(lag_samples, peak_to_median_confidence)`` where
+    ``search[lag : lag + len(pattern)]`` aligns with ``pattern``.
+    """
+    if search.size < pattern.size or pattern.size < sample_rate:
+        return None
+    a = np.concatenate(([search[0]], search[1:] - 0.97 * search[:-1])).astype(np.float64, copy=False)
+    b = np.concatenate(([pattern[0]], pattern[1:] - 0.97 * pattern[:-1])).astype(np.float64, copy=False)
+    a = a - a.mean()
+    b = b - b.mean()
+    if float(np.linalg.norm(a)) < 1e-6 or float(np.linalg.norm(b)) < 1e-6:
+        return None
+    n = next_fast_len(a.size + b.size - 1)
+    A = rfft(a, n=n)
+    B = rfft(b, n=n)
+    G = A * np.conj(B)
+    freqs = rfftfreq(n, d=1.0 / sample_rate)
+    band = (freqs >= low_hz) & (freqs <= min(high_hz, sample_rate * 0.45))
+    mag = np.abs(G)
+    band_mag = mag[band]
+    if band_mag.size == 0 or float(np.sum(band_mag)) <= 1e-12:
+        return None
+    reg = float(np.median(band_mag)) * 1e-3 + 1e-12
+    W = np.where(band, G / (np.power(mag, beta) + reg), 0.0)
+    cc = irfft(W, n=n)
+    valid_len = a.size - b.size + 1
+    if valid_len <= 0:
+        return None
+    c = np.abs(cc[:valid_len])
+    k = int(np.argmax(c))
+    peak = float(c[k])
+    excl_lo = max(0, k - sample_rate // 2)
+    excl_hi = min(valid_len, k + sample_rate // 2)
+    if excl_lo == 0 and excl_hi == valid_len:
+        med = float(np.median(c)) + 1e-12
+    else:
+        outside = np.concatenate((c[:excl_lo], c[excl_hi:]))
+        med = float(np.median(outside)) + 1e-12 if outside.size else 1e-12
+    return k, peak / med
+
+
+def solve_continuous_roll_gcc_phat(
+    windows: Sequence[tuple[int, np.ndarray]],
+    original_sample_count: int,
+    references: Sequence[WaveformReference],
+    sample_rate: int,
+    check_cancelled=lambda: None,
+) -> dict[str, Any]:
+    """Align a real-set continuous lavalier/field WAV using speech-band GCC-PHAT consensus.
+
+    Unlike ``solve_long_recording``, this tolerates head/tail pre-roll and
+    between-take camera pauses where cameras are not rolling at every window,
+    requiring multi-camera consensus, multi-window consensus, or an unambiguous
+    high-SNR single-camera lock.
+    """
+    method = "waveform_alignment"
+    scope = "continuous_roll_gcc_phat"
+
+    def failed(reason: str) -> dict[str, Any]:
+        return {"status": "unresolved", "reason": reason, "method": method, "scope": scope}
+
+    if sample_rate not in (8000, 16000):
+        return failed("unsupported_sample_rate")
+    if type(original_sample_count) is not int or original_sample_count < 4 * sample_rate:
+        return failed("unsupported_recording")
+    if not windows or not references:
+        return failed("insufficient_references")
+
+    deadline = monotonic() + 45
+    hits: list[dict[str, Any]] = []
+    for start, signal in windows:
+        check_cancelled()
+        if monotonic() >= deadline:
+            return failed("budget_incomplete")
+        if type(start) is not int or start < 0 or not _signal(signal, 4 * sample_rate, 8 * sample_rate):
+            continue
+        for ref in references:
+            check_cancelled()
+            if monotonic() >= deadline:
+                return failed("budget_incomplete")
+            if ref.samples.size < signal.size:
+                continue
+            match = _gcc_phat_match(ref.samples, signal, sample_rate)
+            if match is None:
+                continue
+            lag, conf = match
+            if conf < 12.0:
+                continue
+            implied = ref.timeline_start_samples + lag - start
+            hits.append(
+                {
+                    "implied_start_samples": implied,
+                    "confidence": conf,
+                    "camera": ref.camera.strip(),
+                    "canonical_camera": ref.camera.strip().casefold(),
+                    "window_start": start,
+                }
+            )
+
+    if not hits:
+        return failed("weak_or_ambiguous_waveform")
+
+    cluster_radius = sample_rate // 4  # ±250ms absorbs acoustic travel & minor clip offset
+    best_score: tuple[int, int, int, float] | None = None
+    best_cluster: list[dict[str, Any]] = []
+    for anchor in hits:
+        center = anchor["implied_start_samples"]
+        cluster = [item for item in hits if abs(item["implied_start_samples"] - center) <= cluster_radius]
+        unique_cams = {item["canonical_camera"] for item in cluster}
+        unique_wins = {item["window_start"] for item in cluster}
+        # Sum the single best confidence per (camera, window) so duplicate overlapping refs don't inflate score
+        best_per_pair: dict[tuple[str, int], float] = {}
+        for item in cluster:
+            pair = (item["canonical_camera"], item["window_start"])
+            if item["confidence"] > best_per_pair.get(pair, 0.0):
+                best_per_pair[pair] = item["confidence"]
+        score = (1 if len(unique_cams) >= 2 else 0, len(unique_cams), len(unique_wins), sum(best_per_pair.values()))
+        if best_score is None or score > best_score:
+            best_score = score
+            best_cluster = cluster
+
+    if not best_cluster:
+        return failed("weak_or_ambiguous_waveform")
+
+    best_hit = max(best_cluster, key=lambda item: item["confidence"])
+    max_conf = float(best_hit["confidence"])
+    unique_cams = sorted({item["camera"] for item in best_cluster})
+    unique_wins = sorted({item["window_start"] for item in best_cluster})
+    fine_cluster = [
+        item for item in best_cluster
+        if abs(item["implied_start_samples"] - best_hit["implied_start_samples"]) <= sample_rate // 20
+    ]
+    outside_confs = [
+        float(item["confidence"])
+        for item in hits
+        if abs(item["implied_start_samples"] - best_hit["implied_start_samples"]) > cluster_radius
+    ]
+    runner_up = max(outside_confs, default=0.0)
+
+    multi_cam_ok = len(unique_cams) >= 2 and max_conf >= 18.0
+    multi_win_ok = len(unique_wins) >= 2 and max_conf >= 22.0 and (
+        max(item["implied_start_samples"] for item in fine_cluster)
+        - min(item["implied_start_samples"] for item in fine_cluster)
+        <= sample_rate // 10
+    )
+    single_cam_ok = max_conf >= 45.0 and runner_up < max_conf * 0.65
+    if not (multi_cam_ok or multi_win_ok or single_cam_ok):
+        return failed("insufficient_anchor_corroboration")
+
+    target = int(round(float(np.median([item["implied_start_samples"] for item in fine_cluster]))))
+    seconds = Fraction(target, sample_rate)
+    return {
+        "status": "aligned",
+        "reason": "",
+        "method": method,
+        "scope": scope,
+        "sample_rate": sample_rate,
+        "timeline_start_samples": target,
+        "timeline_start_seconds": [seconds.numerator, seconds.denominator],
+        "recording_samples": original_sample_count,
+        "anchor_count": len(unique_wins),
+        "confidence": round(max_conf, 2),
+        "runner_up_confidence": round(runner_up, 2),
+        "cameras": unique_cams,
+        "evidence": [
+            {
+                "camera": item["camera"],
+                "recording_window_start_samples": item["window_start"],
+                "implied_start_samples": item["implied_start_samples"],
+                "confidence": round(float(item["confidence"]), 2),
+            }
+            for item in sorted(best_cluster, key=lambda row: -row["confidence"])[:8]
+        ],
+    }

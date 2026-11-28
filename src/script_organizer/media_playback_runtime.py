@@ -107,7 +107,15 @@ def install_media_playback_runtime() -> None:
 
                     report = _read_json(project.config.output_dir / "sync" / "sync_report.json")
                     recordings = sync_recordings(report, version[0])
-                    if not recordings or not any(row["media_id"] == media_id for row in recordings["placements"]):
+                    in_placements = bool(recordings and any(row["media_id"] == media_id for row in recordings["placements"]))
+                    in_candidates = bool(
+                        recordings
+                        and any(
+                            row["media_id"] == media_id and row.get("status") == "unverified_candidate"
+                            for row in recordings.get("candidates") or []
+                        )
+                    )
+                    if not in_placements and not in_candidates:
                         raise web_server.ApiError(HTTPStatus.NOT_FOUND, "录音未归入当前同步版本")
                     path = _registered_preview_path(project, media_id)
                     if path is None or path.suffix.lower() != ".wav":

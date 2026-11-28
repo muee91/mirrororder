@@ -24,9 +24,12 @@ describe("status center desktop operations contract", () => {
 
   it("keeps terminal failures compact and removes stale failure progress", () => {
     const css = readFileSync(fileURLToPath(new URL("./status-center.css", import.meta.url)), "utf8");
+    const experience = readFileSync(fileURLToPath(new URL("../production/product-experience.css", import.meta.url)), "utf8");
     expect(css).toContain("max-height: min(430px, 52vh)");
+    expect(css).not.toContain(".status-center-section.is-recent .status-center-task-list { max-height:");
     expect(css).toContain(".status-center-section.is-attention .status-center-progress { display: none; }");
     expect(css).toContain("-webkit-line-clamp: 2");
+    expect(experience).not.toContain('.main-stage > .status-center-workbench .production-heading { border-color: #dce3e9; background: #fff; }');
   });
 
   it("renders durable task state through the shared TaskStatusIndicator family", () => {

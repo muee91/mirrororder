@@ -8,6 +8,7 @@ from difflib import SequenceMatcher
 
 from .config import ProjectConfig
 from .models import Candidate, MulticamGroup, ScriptSegment, Transcript
+from .phonetic_zh import phonetic_ngrams, phonetic_similarity
 from .script_semantics import is_placeable_script_segment
 from .transcript import slice_transcript
 
@@ -56,6 +57,26 @@ def _ordered_ngram_coverage(left: str, right: str, size: int = 2) -> float:
     return hits / len(grams)
 
 
+def _cjk_count(text: str) -> int:
+    return sum("\u4e00" <= ch <= "\u9fff" for ch in text)
+
+
+def _blend_with_phonetic(left: str, right: str, char_score: float) -> float:
+    if char_score >= 0.88 or len(left) < 4 or len(right) < 4:
+        return char_score
+    if _cjk_count(left) < 3 or _cjk_count(right) < 3:
+        return char_score
+    if min(len(left), len(right)) / max(1, max(len(left), len(right))) < 0.55:
+        return char_score
+    phon = phonetic_similarity(left, right)
+    if phon <= char_score + 0.08:
+        return char_score
+    blended = char_score * 0.35 + phon * 0.65
+    if char_score < 0.15:
+        blended = min(blended, 0.76)
+    return max(char_score, blended)
+
+
 def _similar(left: str, right: str) -> float:
     if not left or not right:
         return 0.0
@@ -65,7 +86,8 @@ def _similar(left: str, right: str) -> float:
     lcs = lcs_length / max(1, min(len(left), len(right)))
     ordered = max(_ordered_ngram_coverage(left, right, 2), _ordered_ngram_coverage(left, right, 3))
     length = min(len(left), len(right)) / max(1, max(len(left), len(right)))
-    return ratio * 0.40 + lcs * 0.30 + ordered * 0.20 + length * 0.10
+    char_score = ratio * 0.40 + lcs * 0.30 + ordered * 0.20 + length * 0.10
+    return _blend_with_phonetic(left, right, char_score)
 
 
 def _windows(transcript: Transcript, limit: int = 120) -> list[tuple[float, str]]:
@@ -113,11 +135,17 @@ def build_script_window_index(segments: list[ScriptSegment]) -> dict[str, list[t
     index: dict[str, list[tuple[ScriptSegment, tuple[ScriptSegment, ...], str, str]]] = {}
     for segment, script_chunk, text in _script_windows(segments):
         normalized = normalize_text(text)
+        row = (segment, script_chunk, text, normalized)
         for size in (4, 3, 2):
             grams = set(_ngrams(normalized, size))
             for gram in grams:
                 if gram:
-                    index.setdefault(f"{size}:{gram}", []).append((segment, script_chunk, text, normalized))
+                    index.setdefault(f"{size}:{gram}", []).append(row)
+        if _cjk_count(normalized) >= 4:
+            for size in (3, 2):
+                for pgram in set(phonetic_ngrams(normalized, size)):
+                    if pgram:
+                        index.setdefault(f"p{size}:{pgram}", []).append(row)
     return index
 
 
@@ -147,6 +175,17 @@ def _retrieve_script_windows(
     keys.sort(key=lambda item: (item[0], -int(item[1].split(":", 1)[0]), item[1]))
     # A few rare fragments are much more useful than hundreds of common ones.
     keys = keys[:24]
+
+    if len(keys) < 12 and _cjk_count(normalized) >= 4:
+        pkeys: list[tuple[int, str]] = []
+        for size in (3, 2):
+            for pgram in set(phonetic_ngrams(normalized, size)):
+                key = f"p{size}:{pgram}"
+                postings = script_window_index.get(key)
+                if postings:
+                    pkeys.append((len(postings), key))
+        pkeys.sort(key=lambda item: (item[0], -int(item[1][1]), item[1]))
+        keys.extend(pkeys[:16])
 
     possible: dict[tuple[str, ...], tuple[ScriptSegment, tuple[ScriptSegment, ...], str, str, int]] = {}
     for _, key in keys:
@@ -187,6 +226,9 @@ def build_line_index(segments: list[ScriptSegment]) -> dict[str, list[tuple[Scri
         row = (segment, normalized, grams)
         for gram in grams:
             index[gram].append(row)
+        if _cjk_count(normalized) >= 4:
+            for pgram in set(phonetic_ngrams(normalized, 2)):
+                index[f"p2:{pgram}"].append(row)
     return dict(index)
 
 
@@ -218,13 +260,38 @@ def _fuzzy_line_matches(
             if current is None or shared > current[3]:
                 possible[segment.segment_id] = (segment, normalized_script, script_grams, shared)
 
+    asr_pgrams: set[str] = set()
+    has_cjk_phonetic = _cjk_count(normalized) >= 4
+    if has_cjk_phonetic and (len(possible) < 12 or len(retrieval_grams) < 2):
+        asr_pgrams = set(phonetic_ngrams(normalized, 2))
+        p_keys = sorted(
+            (f"p2:{pg}" for pg in asr_pgrams if line_index.get(f"p2:{pg}")),
+            key=lambda k: (len(line_index.get(k, [])), k),
+        )[:16]
+        for pkey in p_keys:
+            for segment, normalized_script, script_grams in line_index.get(pkey, []):
+                if segment.segment_id not in possible:
+                    possible[segment.segment_id] = (
+                        segment,
+                        normalized_script,
+                        script_grams,
+                        len(grams & script_grams),
+                    )
+
     scored: list[tuple[float, ScriptSegment]] = []
     for segment, normalized_script, script_grams, shared in possible.values():
         if shared < minimum_shared_grams:
-            continue
+            if not has_cjk_phonetic or _cjk_count(normalized_script) < 4:
+                continue
+            if not asr_pgrams:
+                asr_pgrams = set(phonetic_ngrams(normalized, 2))
+            phon_shared = len(asr_pgrams & set(phonetic_ngrams(normalized_script, 2)))
+            if phon_shared < max(2, minimum_shared_grams):
+                continue
         ratio = SequenceMatcher(None, normalized, normalized_script, autojunk=False).ratio()
         coverage = shared / max(1, min(len(grams), len(script_grams)))
-        score = ratio * 0.65 + coverage * 0.35
+        char_score = ratio * 0.65 + coverage * 0.35
+        score = _blend_with_phonetic(normalized, normalized_script, char_score)
         threshold = 0.42 if len(normalized) >= 10 else (0.45 if minimum_length < 6 else 0.50)
         if minimum_score is not None:
             threshold = max(threshold, minimum_score)

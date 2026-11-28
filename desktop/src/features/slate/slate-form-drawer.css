@@ -43,15 +43,15 @@
   display: block;
   margin: .125rem auto;
   padding: .125rem .25rem;
-  color: #704b1b;
-  background: #fcf2da;
-  border: 1px solid #dac19a;
+  color: var(--mo-warning);
+  background: var(--mo-warning-soft);
+  border: 1px solid color-mix(in srgb, var(--mo-warning) 40%, var(--mo-border-subtle));
   border-radius: .3rem;
   font-size: .7rem;
   line-height: 1.25;
   overflow-wrap: anywhere;
 }
-tr[data-paper-located] > td { background-color: #fff1c9; }
+tr[data-paper-located] > td { background-color: color-mix(in srgb, var(--mo-warning) 20%, transparent); }
 /* Independent detail at full native-window widths; table has its own local scroll. */
 @container slate-form (min-width:43rem){
  .slate-form-stage[data-inspecting] > .slate-form-paper-area{grid-column:1;grid-row:1}

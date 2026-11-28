@@ -460,9 +460,9 @@ def test_identity_management_keeps_writes_local_and_remote_reads_sanitized() -> 
 
 def test_person_labeling_never_uses_a_full_camera_frame() -> None:
     root = Path(__file__).resolve().parents[1]
-    indexer = (root / "src" / "script_organizer" / "identity_index_v2.py").read_text(encoding="utf-8")
+    engine = (root / "src" / "script_organizer" / "face_video_engine.py").read_text(encoding="utf-8")
     library = (root / "src" / "script_organizer" / "identity_library.py").read_text(encoding="utf-8")
-    assert '"face_crop_path": face_crop_path' in indexer
-    assert '"source_frame_path": str(frame.get("path", "") or "")' in indexer
+    assert '"face_crop_path": face_crop_path' in engine
+    assert '"source_frame_path": str(frame.get("path", "") or "")' in engine
     assert "never fall back to the complete" in library
     assert 'metadata.get("source_frame_path", metadata.get("frame_path", ""))' in library

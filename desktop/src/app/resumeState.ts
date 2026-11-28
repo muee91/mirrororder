@@ -72,10 +72,14 @@ export function loadAppResume(storage: StorageLike | null = browserStorage()): A
   }
 }
 
+function isTransientTempPath(path: string): boolean {
+  return /^\/(?:private\/)?tmp(?:\/|$)/i.test(path.trim());
+}
+
 function distinctRecentWorkspaces(values: readonly unknown[]): string[] {
   const seen = new Set<string>();
   return values.map(normalized).filter(path => {
-    if (!path) return false;
+    if (!path || isTransientTempPath(path)) return false;
     const key = path.replace(/[\\/]+$/, "").replace(/[\\/]workspace\.toml$/i, "").normalize("NFC");
     if (seen.has(key)) return false;
     seen.add(key);
@@ -101,7 +105,7 @@ export function loadRecentWorkspaces(storage: StorageLike | null = browserStorag
 export function rememberRecentWorkspace(workspacePath: string, storage: StorageLike | null = browserStorage()): string[] {
   const nextPath = workspacePath.trim();
   const existing = loadRecentWorkspaces(storage);
-  if (!nextPath || !storage) return existing;
+  if (!nextPath || isTransientTempPath(nextPath) || !storage) return existing;
   const next = distinctRecentWorkspaces([nextPath, ...existing]);
   try {
     storage.setItem(RECENT_WORKSPACES_KEY, JSON.stringify(next));
@@ -114,7 +118,7 @@ export function rememberRecentWorkspace(workspacePath: string, storage: StorageL
 export function rememberWorkspace(workspacePath: string, storage: StorageLike | null = browserStorage()): void {
   if (!storage) return;
   const nextPath = workspacePath.trim();
-  if (!nextPath) return;
+  if (!nextPath || isTransientTempPath(nextPath)) return;
   try {
     const current = loadAppResume(storage);
     rememberRecentWorkspace(nextPath, storage);

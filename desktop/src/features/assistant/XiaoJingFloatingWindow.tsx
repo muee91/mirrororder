@@ -7,6 +7,10 @@ import {
   readXiaoJingContext, readXiaoJingWindowState, setXiaoJingAlwaysOnTop,
   type XiaoJingContextSnapshot, type XiaoJingMainAction, type XiaoJingWindowState,
 } from "../../api/xiaojingWindow";
+import {
+  applyDesktopAppearance, normalizeDesktopAppearance, readDesktopAppearance, resolveDesktopTheme,
+  type DesktopResolvedTheme,
+} from "../../app/desktopAppearance";
 import { StudioIcon, type StudioIconName } from "../../components/StudioIcons";
 import { cameraPresentation } from "../media/cameraPresentation";
 import { AnswerMarkdown, evidenceTitle } from "./assistantMarkdown";
@@ -64,16 +68,19 @@ interface DeskProps {
   connecting: boolean;
   windowState: XiaoJingWindowState | null;
   windowMessage: string;
+  resolvedTheme: DesktopResolvedTheme;
   desktop: boolean;
   mac: boolean;
   pinning: boolean;
   onSelectProject: (projectId: string) => void;
   onTogglePin: () => void;
   onHide: () => void;
+  onClearWindowMessage: () => void;
 }
 
 function XiaoJingDesk({
-  snapshot, connecting, windowState, windowMessage, desktop, mac, pinning, onSelectProject, onTogglePin, onHide,
+  snapshot, connecting, windowState, windowMessage, resolvedTheme, desktop, mac, pinning,
+  onSelectProject, onTogglePin, onHide, onClearWindowMessage,
 }: DeskProps) {
   const baseUrl = snapshot?.base_url ?? "";
   const projectId = snapshot?.project_id ?? "";
@@ -81,8 +88,8 @@ function XiaoJingDesk({
   const selectionSummary = snapshot?.selection_summary ?? "";
   const hasProject = Boolean(baseUrl && projectId);
   const conversation = useAssistantConversation(baseUrl, projectId);
-  const textRoute = useAssistantTextRoute(baseUrl, hasProject);
-  const { status, items, loading, turns, controlsLocked, command, message, setMessage } = conversation;
+  const textRoute = useAssistantTextRoute(baseUrl, hasProject, snapshot?.current_page ?? "");
+  const { status, items, loading, turns, controlsLocked, command, message, setMessage, lastFailedAsk } = conversation;
   const { copied, copy } = useAssistantCopy<number>(() => setMessage("无法复制，请选中回答文字后手动复制。"));
   const [tab, setTab] = useState<"chat" | "items">("chat");
   const [scopeMode, setScopeMode] = useState<"auto" | "selection">("auto");
@@ -168,7 +175,7 @@ function XiaoJingDesk({
   const shortcut = mac ? "⌘J" : "Ctrl+J";
   const globalShortcut = mac ? "⌘⌥J" : "Ctrl+Alt+J";
 
-  return <main className="xj-hud" aria-label="小镜">
+  return <main className="xj-hud" data-theme={resolvedTheme} aria-label="小镜">
     <header className={`xj-header${desktop && mac ? " xj-header-mac" : ""}`} data-tauri-drag-region>
       <div className="xj-header-identity" data-tauri-drag-region>
         <span className="xj-header-mark" data-tauri-drag-region><StudioIcon name="sparkle" size={17} /></span>
@@ -210,7 +217,30 @@ function XiaoJingDesk({
 
     {monitor && <XiaoJingMonitor key={monitor.revision} baseUrl={baseUrl} projectId={projectId} row={monitor.row}
       onClose={closeMonitor} onPlaying={setPlaying} onFocusTake={focusTake} />}
-    {(windowMessage || message) && <p className="xj-feedback" role="status">{windowMessage || message}</p>}
+    {(windowMessage || message) && (
+      <div className="xj-feedback" role="status">
+        <span>{windowMessage || message}</span>
+        <span className="xj-feedback-actions">
+          {lastFailedAsk && !windowMessage ? (
+            <>
+              <button type="button" disabled={controlsLocked} onClick={() => conversation.retryLastAsk()}>重试</button>
+              <button type="button" disabled={controlsLocked} onClick={() => conversation.refreshStatus()}>刷新对话</button>
+            </>
+          ) : null}
+          <button
+            type="button"
+            className="xj-feedback-close"
+            aria-label="关闭提示"
+            onClick={() => {
+              if (windowMessage) onClearWindowMessage();
+              setMessage("");
+            }}
+          >
+            ×
+          </button>
+        </span>
+      </div>
+    )}
 
     {!hasProject ? <section className="xj-scroll xj-empty" aria-label="项目状态">
       <div className="xj-prism" aria-hidden="true"><StudioIcon name="sparkle" size={27} /></div>
@@ -242,7 +272,18 @@ function XiaoJingDesk({
             </div>}
           </article>;
         })}
-        {!loading && status && !items.length && <p className="xj-muted">当前没有待处理事项。</p>}
+        {!loading && status && !items.length && (
+          !status.summary && !status.updated_at ? (
+            <div className="xj-items-unscanned">
+              <p className="xj-muted">尚未检查此项目的待处理事项，点下方按钮立即生成清单。</p>
+              <button type="button" disabled={controlsLocked} onClick={() => conversation.cycle()}>
+                <StudioIcon name="refresh" size={14} /> 立即检查项目事项
+              </button>
+            </div>
+          ) : (
+            <p className="xj-muted">当前没有待处理事项。</p>
+          )
+        )}
       </section>
     ) : <>
       <section className="xj-scroll xj-thread" id="xj-project-view" role="log" aria-label="小镜对话">
@@ -350,6 +391,33 @@ export function XiaoJingFloatingWindow() {
   const [message, setMessage] = useState("");
   const [pinning, setPinning] = useState(false);
   const [requestedProject, setRequestedProject] = useState<{ workspaceId: string; projectId: string } | null>(null);
+  const [resolvedTheme, setResolvedTheme] = useState<DesktopResolvedTheme>(() => resolveDesktopTheme(readDesktopAppearance()));
+
+  useEffect(() => {
+    const syncTheme = (rawAppearance?: string) => {
+      const normalized = normalizeDesktopAppearance(rawAppearance || readDesktopAppearance());
+      applyDesktopAppearance(normalized);
+      setResolvedTheme(resolveDesktopTheme(normalized));
+    };
+    syncTheme(snapshot?.appearance);
+    const onStorage = (event: StorageEvent) => {
+      if (!event.key || event.key === "mirrororder.desktop.appearance") {
+        syncTheme(event.newValue ?? undefined);
+      }
+    };
+    const mediaQuery = globalThis.matchMedia?.("(prefers-color-scheme: dark)");
+    const onMediaChange = () => {
+      if (normalizeDesktopAppearance(snapshot?.appearance || readDesktopAppearance()) === "system") {
+        syncTheme("system");
+      }
+    };
+    globalThis.addEventListener?.("storage", onStorage);
+    mediaQuery?.addEventListener?.("change", onMediaChange);
+    return () => {
+      globalThis.removeEventListener?.("storage", onStorage);
+      mediaQuery?.removeEventListener?.("change", onMediaChange);
+    };
+  }, [snapshot?.appearance]);
 
   useEffect(() => {
     let active = true;
@@ -422,6 +490,7 @@ export function XiaoJingFloatingWindow() {
 
   return <XiaoJingDesk key={JSON.stringify([context?.base_url, context?.workspace_id, context?.project_id])}
     snapshot={context} connecting={connecting} desktop={desktop} mac={mac}
-    windowState={windowState} windowMessage={message} pinning={pinning}
-    onSelectProject={selectProject} onTogglePin={() => void pin()} onHide={hide} />;
+    windowState={windowState} windowMessage={message} resolvedTheme={resolvedTheme} pinning={pinning}
+    onSelectProject={selectProject} onTogglePin={() => void pin()} onHide={hide}
+    onClearWindowMessage={() => setMessage("")} />;
 }

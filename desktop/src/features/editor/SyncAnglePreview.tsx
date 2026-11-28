@@ -15,9 +15,10 @@ interface Props {
   muteListening?: boolean;
   panLeft?: boolean;
   clock?: SyncPreviewClock;
+  onVideoAspect?: (ratio: number) => void;
 }
 
-export function SyncAnglePreview({ src, sourceTime, playing, muteListening = false, panLeft = false, clock }: Props) {
+export function SyncAnglePreview({ src, sourceTime, playing, muteListening = false, panLeft = false, clock, onVideoAspect }: Props) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const pannerRef = useRef<{ ctx: AudioContext; panner: StereoPannerNode; el: HTMLVideoElement } | null>(null);
   const [hasMetadata, setHasMetadata] = useState(false);
@@ -81,7 +82,14 @@ export function SyncAnglePreview({ src, sourceTime, playing, muteListening = fal
   return <>
     <video className="multicam-sync-video" ref={attach} src={src} aria-hidden="true"
       data-listening={clock ? "" : undefined} muted={!clock || muteListening} hidden={failed} playsInline preload="auto"
-      onLoadedMetadata={event => { setHasMetadata(true); clock?.onLoadedMetadata?.(event); }}
+      onLoadedMetadata={event => {
+        setHasMetadata(true);
+        const target = event.currentTarget;
+        if (target.videoWidth > 0 && target.videoHeight > 0) {
+          onVideoAspect?.(target.videoWidth / target.videoHeight);
+        }
+        clock?.onLoadedMetadata?.(event);
+      }}
       onError={event => { setFailed(true); clock?.onError?.(event); }}
       onSeeked={clock?.onSeeked} onPlay={clock?.onPlay} onPause={clock?.onPause}
       onTimeUpdate={clock?.onTimeUpdate} onEnded={clock?.onEnded} />

@@ -1,12 +1,11 @@
 import { isTauri } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { DesktopClient } from "../../api/desktop";
-import { ProductionClient, type SlateBoard, type SlateRecord } from "../../api/production";
+import { ProductionClient, type CastAlbumRole, type SlateBoard, type SlateRecord } from "../../api/production";
 import { ProjectTaskClient } from "../../api/tasks";
 import { readCurrentOperator, requestCurrentOperator } from "../../components/CurrentOperatorControl";
 import { SlateStatusIndicator } from "../../components/StatusIndicators";
-import { cameraPresentation } from "../media/cameraPresentation";
-import { useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent } from "react";
 import type { ProductionNavigationIntent, ProductionSelectionContext } from "../production/productionNavigation";
 import type {
   ProjectSummary,
@@ -21,7 +20,9 @@ import { ScriptEpisodeView, dragGroupId, scriptDomId } from "../material-script/
 import type { ScriptProjectionMode } from "../material-script/ScriptBlock";
 import { mappingLabel, takeDisplayLabel } from "../material-script/TakeCard";
 import { isPlaceableScriptBlock } from "./scriptSemantics";
-import { TakeInspector } from "../material-script/TakeInspector";
+import { extractScriptCharacters, extractTakeRoles, rolesForClip, scriptBlockCharacters } from "./scriptRoles";
+import { ScriptPoolVirtualList } from "./ScriptPoolVirtualList";
+import { ScriptPreviewDock, type ScriptPreviewDockHandle } from "./ScriptPreviewDock";
 import { DRAG_TAKE_MIME, VirtualTakeList, episodeLabel } from "../material-script/VirtualTakeList";
 import {
   candidateTakeIds,
@@ -40,8 +41,16 @@ import "../material-script/material-script.css";
 
 // Cross-workspace labels remain part of the Material workspace contract. >在素材中打开</button> >在审阅中打开</button> >到时间线</button>
 
-type DrawerView = "pool" | "segment" | "detail" | "batch";
+type DrawerView = "pool" | "segment" | "excluded" | "batch";
 type WriteState = "idle" | "saving" | "error";
+
+interface FloatingToast {
+  id: number;
+  tone: "info" | "saving" | "error";
+  message: string;
+  undoLabel?: string;
+  onUndo?: () => void;
+}
 
 interface Props {
   baseUrl: string;
@@ -53,6 +62,7 @@ interface Props {
   focusIntent?: ProductionNavigationIntent | null;
   onSelectionChange?: (groupId: string | null, clipId: string | null, scriptSegmentId: string | null) => void;
   onOpenMaterial?: (groupId: string, clipId?: string | null, scriptSegmentId?: string | null) => void;
+  onOpenIdentity?: () => void;
   onOpenSlate?: (groupId: string, clipId?: string | null, scriptSegmentId?: string | null) => void;
   onOpenReview?: (groupId: string, clipId?: string | null, scriptSegmentId?: string | null) => void;
   onOpenTimeline?: (groupId: string, clipId?: string | null, scriptSegmentId?: string | null) => void;
@@ -63,6 +73,66 @@ const PROJECTION_OPTIONS: Array<{ value: ScriptProjectionMode; label: string }> 
   { value: "coverage", label: "覆盖" },
   { value: "issues", label: "问题" },
 ];
+
+const SCRIPT_ALIGNMENT_DEFAULT_WIDTH = 420;
+const SCRIPT_ALIGNMENT_MIN_WIDTH = 320;
+const SCRIPT_ALIGNMENT_MAX_WIDTH = 720;
+const SCRIPT_DOCK_TILE_MIN_HEIGHT = 68;
+const SCRIPT_DOCK_TILE_MAX_HEIGHT = 340;
+
+function alignmentWidthKey(projectId: string): string {
+  return `mirrororder.script.alignment-width:${projectId}`;
+}
+
+function readAlignmentWidth(projectId: string): number {
+  try {
+    const raw = globalThis.localStorage?.getItem(alignmentWidthKey(projectId));
+    const parsed = raw ? Number(raw) : NaN;
+    if (Number.isFinite(parsed) && parsed >= SCRIPT_ALIGNMENT_MIN_WIDTH && parsed <= SCRIPT_ALIGNMENT_MAX_WIDTH) {
+      return Math.round(parsed);
+    }
+  } catch {
+    // Ignore storage unavailability in sandboxed environments.
+  }
+  return SCRIPT_ALIGNMENT_DEFAULT_WIDTH;
+}
+
+function writeAlignmentWidth(projectId: string, width: number): void {
+  try {
+    globalThis.localStorage?.setItem(alignmentWidthKey(projectId), String(Math.round(width)));
+  } catch {
+    // Persisting pane width is best-effort convenience.
+  }
+}
+
+function dockTileHeightKey(projectId: string): string {
+  return `mirrororder.script.dock-tile-height:${projectId}`;
+}
+
+function readDockTileHeight(projectId: string): number | null {
+  try {
+    const raw = globalThis.localStorage?.getItem(dockTileHeightKey(projectId));
+    const parsed = raw ? Number(raw) : NaN;
+    if (Number.isFinite(parsed) && parsed >= SCRIPT_DOCK_TILE_MIN_HEIGHT && parsed <= SCRIPT_DOCK_TILE_MAX_HEIGHT) {
+      return Math.round(parsed);
+    }
+  } catch {
+    // Ignore storage unavailability in sandboxed environments.
+  }
+  return null;
+}
+
+function writeDockTileHeight(projectId: string, height: number | null): void {
+  try {
+    if (height === null) {
+      globalThis.localStorage?.removeItem(dockTileHeightKey(projectId));
+    } else {
+      globalThis.localStorage?.setItem(dockTileHeightKey(projectId), String(Math.round(height)));
+    }
+  } catch {
+    // Persisting dock height is best-effort convenience.
+  }
+}
 
 function roughPreviewLabel(plan: RoughPlacementPayload["plans"][number]): string {
   const range = plan.take_start === plan.take_end ? `T${plan.take_start}` : `T${plan.take_start}–T${plan.take_end}`;
@@ -102,10 +172,12 @@ function scriptBlockSearchText(sceneHeading: string, block: ReviewScriptBlock): 
 }
 
 function takeSearchText(take: ReviewTakeGroup): string {
+  const roleTerms = extractTakeRoles(take).flatMap((role) => [role.displayName, role.roleName, role.label]);
   return [
     takeDisplayLabel(take),
     take.transcript.text,
     mappingLabel(take),
+    ...roleTerms,
     ...take.angles.flatMap((angle) => [angle.name, angle.camera, angle.shot_type || ""]),
   ].join(" ").toLocaleLowerCase("zh-CN");
 }
@@ -179,11 +251,13 @@ export function ScriptWorkspace({
   playbackFocus,
   focusIntent = null,
   onSelectionChange,
+  onOpenIdentity,
   onOpenSlate,
   onOpenReview,
 }: Props) {
   const { connection, loadState, message, model, refresh } = useReviewModelSnapshot(baseUrl, project.project_id);
   const [slateBoard, setSlateBoard] = useState<SlateBoard | null>(null);
+  const [castAlbumRoles, setCastAlbumRoles] = useState<CastAlbumRole[]>([]);
   const roughPlacement = useMemo(() => new RoughPlacementClient(baseUrl), [baseUrl]);
   const [activeEpisode, setActiveEpisode] = useState<number | null>(null);
   const [projectionMode, setProjectionMode] = useState<ScriptProjectionMode>("script");
@@ -194,10 +268,32 @@ export function ScriptWorkspace({
   const [draggingGroupId, setDraggingGroupId] = useState<string | null>(null);
   const [actor, setActor] = useState(readCurrentOperator);
   const [drawerOpen, setDrawerOpen] = useState(true);
-  const [drawerView, setDrawerView] = useState<DrawerView>(initialGroupId ? "detail" : "pool");
+  const [alignmentWidth, setAlignmentWidth] = useState(() => readAlignmentWidth(project.project_id));
+  const [resizingAlignment, setResizingAlignment] = useState(false);
+  const alignmentResizeStartRef = useRef<{ x: number; width: number } | null>(null);
+  const [dockTileHeight, setDockTileHeight] = useState<number | null>(() => readDockTileHeight(project.project_id));
+  const [resizingDock, setResizingDock] = useState(false);
+  const dockResizeStartRef = useRef<{ y: number; height: number; factor: number } | null>(null);
+  const alignmentPaneRef = useRef<HTMLElement | null>(null);
+  const [drawerView, setDrawerView] = useState<DrawerView>("pool");
   const [poolQuery, setPoolQuery] = useState("");
   const [poolSceneOnly, setPoolSceneOnly] = useState(false);
-  const [detailReturnView, setDetailReturnView] = useState<"pool" | "segment">("pool");
+  const [poolFilterNoDialogue, setPoolFilterNoDialogue] = useState(false);
+  const [poolFilterShort, setPoolFilterShort] = useState(false);
+  const [poolRoleFilter, setPoolRoleFilter] = useState("");
+  const [identityTaskState, setIdentityTaskState] = useState<"idle" | "submitting" | "submitted" | "error">("idle");
+  const [dockCollapsed, setDockCollapsed] = useState(false);
+  const [dockExpandedVideo, setDockExpandedVideo] = useState(false);
+  const [autoPlayOnStep, setAutoPlayOnStep] = useState(true);
+  const [autoPlayNonce, setAutoPlayNonce] = useState(0);
+  const [checkedGroupIds, setCheckedGroupIds] = useState<Set<string>>(() => new Set());
+  const lastCheckedIndexRef = useRef<number | null>(null);
+  const [optimisticExcluded, setOptimisticExcluded] = useState<Record<string, boolean>>({});
+  const [toast, setToast] = useState<FloatingToast | null>(null);
+  const toastSeqRef = useRef(0);
+  const reviewRevisionRef = useRef<number | undefined>(undefined);
+  const previewVideoRef = useRef<HTMLVideoElement | null>(null);
+  const previewPlaybackRef = useRef<ScriptPreviewDockHandle | null>(null);
   const [writeState, setWriteState] = useState<WriteState>("idle");
   const [scriptPath, setScriptPath] = useState("");
   const [attachState, setAttachState] = useState<"idle" | "saving" | "submitted" | "error">("idle");
@@ -206,12 +302,10 @@ export function ScriptWorkspace({
   const [autoMatchState, setAutoMatchState] = useState<"idle" | "submitting" | "submitted" | "error">("idle");
   const [autoMatchMessage, setAutoMatchMessage] = useState("");
   const [autoMatchDismissed, setAutoMatchDismissed] = useState(false);
-  const [writeMessage, setWriteMessage] = useState("");
   const [roughText, setRoughText] = useState("");
   const [roughPreview, setRoughPreview] = useState<RoughPlacementPayload | null>(null);
   const [auditionIndex, setAuditionIndex] = useState(0);
   const [auditionAutoAdvance, setAuditionAutoAdvance] = useState(true);
-  const auditionVideoRef = useRef<HTMLVideoElement | null>(null);
   const appliedFocusKey = useRef("");
   const lastEmittedSelectionRef = useRef<string | null>(null);
   const appliedIntentNonceRef = useRef<number | null>(null);
@@ -219,11 +313,115 @@ export function ScriptWorkspace({
   const splitWorkbenchRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
+    setAlignmentWidth(readAlignmentWidth(project.project_id));
+    setDockTileHeight(readDockTileHeight(project.project_id));
+  }, [project.project_id]);
+
+  const maxAlignmentWidth = useCallback((): number => {
+    const containerWidth = splitWorkbenchRef.current?.clientWidth || 1200;
+    return Math.max(SCRIPT_ALIGNMENT_MIN_WIDTH, Math.min(SCRIPT_ALIGNMENT_MAX_WIDTH, Math.floor(containerWidth * 0.56)));
+  }, []);
+
+  const updateAlignmentWidth = useCallback((nextWidth: number, persist: boolean) => {
+    const clamped = Math.max(SCRIPT_ALIGNMENT_MIN_WIDTH, Math.min(maxAlignmentWidth(), Math.round(nextWidth)));
+    setAlignmentWidth(clamped);
+    if (persist) writeAlignmentWidth(project.project_id, clamped);
+  }, [maxAlignmentWidth, project.project_id]);
+
+  const updateDockTileHeight = useCallback((nextHeight: number | null, persist: boolean) => {
+    if (nextHeight === null) {
+      setDockTileHeight(null);
+      if (persist) writeDockTileHeight(project.project_id, null);
+      return;
+    }
+    const clamped = Math.max(SCRIPT_DOCK_TILE_MIN_HEIGHT, Math.min(SCRIPT_DOCK_TILE_MAX_HEIGHT, Math.round(nextHeight)));
+    setDockTileHeight(clamped);
+    if (persist) writeDockTileHeight(project.project_id, clamped);
+  }, [project.project_id]);
+
+  useEffect(() => {
+    if (!resizingAlignment) return;
+    const onMove = (event: PointerEvent) => {
+      const start = alignmentResizeStartRef.current;
+      if (start) updateAlignmentWidth(start.width + start.x - event.clientX, false);
+    };
+    const onEnd = (event: PointerEvent) => {
+      const start = alignmentResizeStartRef.current;
+      if (start) updateAlignmentWidth(start.width + start.x - event.clientX, true);
+      alignmentResizeStartRef.current = null;
+      setResizingAlignment(false);
+    };
+    globalThis.addEventListener("pointermove", onMove);
+    globalThis.addEventListener("pointerup", onEnd);
+    globalThis.addEventListener("pointercancel", onEnd);
+    return () => {
+      globalThis.removeEventListener("pointermove", onMove);
+      globalThis.removeEventListener("pointerup", onEnd);
+      globalThis.removeEventListener("pointercancel", onEnd);
+    };
+  }, [resizingAlignment, updateAlignmentWidth]);
+
+  useEffect(() => {
+    if (!resizingDock) return;
+    const onMove = (event: PointerEvent) => {
+      const start = dockResizeStartRef.current;
+      if (start) updateDockTileHeight(start.height + (event.clientY - start.y) / start.factor, false);
+    };
+    const onEnd = (event: PointerEvent) => {
+      const start = dockResizeStartRef.current;
+      if (start) updateDockTileHeight(start.height + (event.clientY - start.y) / start.factor, true);
+      dockResizeStartRef.current = null;
+      setResizingDock(false);
+    };
+    globalThis.addEventListener("pointermove", onMove);
+    globalThis.addEventListener("pointerup", onEnd);
+    globalThis.addEventListener("pointercancel", onEnd);
+    return () => {
+      globalThis.removeEventListener("pointermove", onMove);
+      globalThis.removeEventListener("pointerup", onEnd);
+      globalThis.removeEventListener("pointercancel", onEnd);
+    };
+  }, [resizingDock, updateDockTileHeight]);
+
+  const showToast = useCallback((
+    tone: FloatingToast["tone"],
+    text: string,
+    undo?: { label: string; action: () => void },
+  ) => {
+    toastSeqRef.current += 1;
+    setToast({
+      id: toastSeqRef.current,
+      tone,
+      message: text,
+      undoLabel: undo?.label,
+      onUndo: undo?.action,
+    });
+  }, []);
+
+  useEffect(() => {
+    if (typeof model?.revisions?.review === "number") {
+      reviewRevisionRef.current = model.revisions.review;
+    }
+  }, [model?.revisions?.review]);
+
+  useEffect(() => {
+    if (!toast || toast.tone === "saving") return;
+    const timer = globalThis.setTimeout(() => {
+      setToast((current) => (current?.id === toast.id ? null : current));
+    }, 5200);
+    return () => globalThis.clearTimeout(timer);
+  }, [toast]);
+
+  useEffect(() => {
     let active = true;
     void new ProductionClient(baseUrl)
       .scriptSupervisor(project.project_id)
       .then((board) => { if (active) setSlateBoard(board); })
       .catch(() => { if (active) setSlateBoard(null); });
+    void new ProductionClient(baseUrl)
+      .castAlbum(project.project_id)
+      .then((album) => { if (active) setCastAlbumRoles(album.roles); })
+      .catch(() => { if (active) setCastAlbumRoles([]); });
     return () => { active = false; };
   }, [baseUrl, project.project_id]);
 
@@ -305,8 +503,13 @@ export function ScriptWorkspace({
       );
       setActiveEpisode(episode);
       setSelectedScriptSegmentId(resolvedSegmentId);
-      setDrawerView(focused ? "detail" : "pool");
-      setDetailReturnView("pool");
+      setDrawerView(
+        focused?.editorial_state?.excluded
+          ? "excluded"
+          : focused && focused.effective_mapping.script_segment_ids.length > 0
+            ? "segment"
+            : "pool",
+      );
       setDrawerOpen(true);
       appliedFocusKey.current = focusKey;
       if (hasNewIntent && focusIntent) appliedIntentNonceRef.current = focusIntent.nonce;
@@ -409,7 +612,18 @@ export function ScriptWorkspace({
 
   const selectedScene = useMemo(() => selectedEpisode?.scenes.find((scene) => scene.script_blocks.some((block) => block.segment_id === selectedScriptSegmentId)) ?? null, [selectedEpisode, selectedScriptSegmentId]);
   const selectedSceneKey = selectedScene ? normalizeSceneKey(selectedScene.heading || selectedScene.scene_id) : "";
-  const unmappedTakes = useMemo(() => model?.take_groups.filter((take) => take.effective_mapping.script_segment_ids.length === 0) ?? [], [model]);
+  const isTakeExcluded = useCallback(
+    (take: ReviewTakeGroup) => optimisticExcluded[take.group_id] ?? (take.editorial_state?.excluded === true),
+    [optimisticExcluded],
+  );
+  const excludedTakes = useMemo(
+    () => model?.take_groups.filter((take) => isTakeExcluded(take)) ?? [],
+    [isTakeExcluded, model],
+  );
+  const unmappedTakes = useMemo(
+    () => model?.take_groups.filter((take) => !isTakeExcluded(take) && take.effective_mapping.script_segment_ids.length === 0) ?? [],
+    [isTakeExcluded, model],
+  );
   const autoMatchSummary = useMemo(() => {
     const takes = model?.take_groups ?? [];
     return {
@@ -425,9 +639,57 @@ export function ScriptWorkspace({
       return record ? sceneRecordMatches(record, selectedEpisode.episode, selectedSceneKey) : false;
     }).length;
   }, [selectedEpisode, selectedSceneKey, slateBoard, unmappedTakes]);
+  const noDialoguePoolCount = useMemo(
+    () => unmappedTakes.filter((take) => {
+      const text = take.transcript.text?.trim() ?? "";
+      return !text || text === "无可靠对白";
+    }).length,
+    [unmappedTakes],
+  );
+  const shortPoolCount = useMemo(
+    () => unmappedTakes.filter((take) => take.duration < 5).length,
+    [unmappedTakes],
+  );
+  const projectCharacters = useMemo(() => extractScriptCharacters(model?.episodes ?? []), [model]);
+  const blockCharacters = useMemo(
+    () => scriptBlockCharacters(selectedBlock, projectCharacters),
+    [projectCharacters, selectedBlock],
+  );
+  const orderedScriptCharacters = useMemo(() => {
+    const seen = new Set(blockCharacters);
+    return [...blockCharacters, ...projectCharacters.filter((name) => !seen.has(name))];
+  }, [blockCharacters, projectCharacters]);
+  const hasAnyProjectIdentities = useMemo(
+    () => (model?.take_groups ?? []).some((take) => (take.people?.faces?.length ?? 0) > 0 || (take.people?.speakers?.length ?? 0) > 0),
+    [model],
+  );
+  const recognizedRolesInPool = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const take of unmappedTakes) {
+      const seenInTake = new Set<string>();
+      for (const role of extractTakeRoles(take)) {
+        const name = role.displayName;
+        if (!name || seenInTake.has(name)) continue;
+        seenInTake.add(name);
+        counts.set(name, (counts.get(name) ?? 0) + 1);
+      }
+    }
+    return [...counts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "zh-CN"))
+      .map(([name, count]) => ({ name, count }));
+  }, [unmappedTakes]);
+  const suggestedBlockRole = useMemo(() => {
+    for (const name of blockCharacters) {
+      const match = recognizedRolesInPool.find((item) => item.name === name);
+      if (match) return match;
+    }
+    return null;
+  }, [blockCharacters, recognizedRolesInPool]);
   const poolTakes = useMemo(() => {
     const needle = poolQuery.trim().toLocaleLowerCase("zh-CN");
-    return unmappedTakes.filter((take) => {
+    const isExcludedTab = drawerView === "excluded";
+    const sourceTakes = isExcludedTab ? excludedTakes : unmappedTakes;
+    return sourceTakes.filter((take) => {
       const record = slateRecordForTake(slateBoard, take);
       const searchable = [
         takeSearchText(take),
@@ -435,20 +697,31 @@ export function ScriptWorkspace({
         record?.note ?? "",
       ].join(" ").toLocaleLowerCase("zh-CN");
       if (needle && !searchable.includes(needle)) return false;
-      if (poolSceneOnly && selectedEpisode && selectedSceneKey) {
-        return Boolean(record && sceneRecordMatches(record, selectedEpisode.episode, selectedSceneKey));
+      if (!isExcludedTab && poolSceneOnly && selectedEpisode && selectedSceneKey) {
+        if (!record || !sceneRecordMatches(record, selectedEpisode.episode, selectedSceneKey)) return false;
+      }
+      if (!isExcludedTab && poolFilterNoDialogue) {
+        const text = take.transcript.text?.trim() ?? "";
+        if (text && text !== "无可靠对白") return false;
+      }
+      if (!isExcludedTab && poolFilterShort && take.duration >= 5) return false;
+      if (!isExcludedTab && poolRoleFilter) {
+        const hasRole = extractTakeRoles(take).some(
+          (role) => role.displayName === poolRoleFilter || role.roleName === poolRoleFilter,
+        );
+        if (!hasRole) return false;
       }
       return true;
     });
-  }, [poolQuery, poolSceneOnly, selectedEpisode, selectedSceneKey, slateBoard, unmappedTakes]);
+  }, [drawerView, excludedTakes, poolFilterNoDialogue, poolFilterShort, poolQuery, poolRoleFilter, poolSceneOnly, selectedEpisode, selectedSceneKey, slateBoard, unmappedTakes]);
 
-  function selectTake(take: ReviewTakeGroup, openDetail = false): void {
+  function selectTake(take: ReviewTakeGroup, triggerAutoPlay = false): void {
     setSelectedGroupId(take.group_id);
-    setSelectedClipId(take.angles[0]?.clip_id ?? null);
-    if (openDetail) {
-      setDrawerView("detail");
-      setDetailReturnView(selectedScriptSegmentId ? "segment" : "pool");
-      setDrawerOpen(true);
+    setSelectedClipId((current) => (
+      take.angles.some((angle) => angle.clip_id === current) ? current : take.angles[0]?.clip_id ?? null
+    ));
+    if (triggerAutoPlay) {
+      setAutoPlayNonce((n) => n + 1);
     }
   }
 
@@ -478,6 +751,67 @@ export function ScriptWorkspace({
     } catch (error) {
       setAutoMatchState("error");
       setAutoMatchMessage(reviewModelErrorMessage(error));
+    }
+  }
+
+  async function runIdentityIndex(): Promise<void> {
+    if (identityTaskState === "submitting") return;
+    setIdentityTaskState("submitting");
+    try {
+      await new ProjectTaskClient(baseUrl).submit(project.project_id, {
+        type: "identity_index",
+        targets: { kind: "both" },
+        actor: "desktop-v2",
+        idempotencyKey: `script-identity:${project.project_id}:${model?.revisions?.analysis ?? "initial"}`,
+      });
+      setIdentityTaskState("submitted");
+      showToast("info", "已提交镜头人脸与声纹角色识别任务");
+    } catch (error) {
+      setIdentityTaskState("error");
+      showToast("error", reviewModelErrorMessage(error));
+    }
+  }
+
+  async function confirmTakeIdentity(
+    identityId: string,
+    label: string,
+    roleName: string,
+    disposition: "active" | "extra" | "ignored" = "active",
+  ): Promise<void> {
+    try {
+      await new ProductionClient(baseUrl).confirmIdentity(project.project_id, {
+        identityId,
+        label,
+        roleName,
+        disposition,
+        mergeSameRole: disposition === "active",
+      });
+      await refresh();
+      showToast(
+        "info",
+        disposition === "ignored"
+          ? "已忽略此废人脸"
+          : disposition === "extra"
+            ? "已标为群演"
+            : `已标记角色：${roleName}`,
+      );
+    } catch (error) {
+      showToast("error", reviewModelErrorMessage(error));
+    }
+  }
+
+  async function addFaceToCastAlbum(roleName: string, sourceIdentityId: string, actorName = ""): Promise<void> {
+    try {
+      const client = new ProductionClient(baseUrl);
+      await client.addCastAlbumPhoto(project.project_id, {
+        roleName,
+        actorName,
+        sourceIdentityId,
+      });
+      const updated = await client.castAlbum(project.project_id);
+      setCastAlbumRoles(updated.roles);
+    } catch {
+      // Best-effort album enrichment; role confirmation already succeeded.
     }
   }
 
@@ -519,50 +853,51 @@ export function ScriptWorkspace({
     if (!actor.trim()) {
       requestCurrentOperator();
       setWriteState("error");
-      setWriteMessage("先填写审核昵称，再写入人工归集。");
+      showToast("error", "先填写审核昵称，再写入人工归集。");
       return;
     }
     setWriteState("saving");
-    setWriteMessage("正在写入人工归集…");
+    showToast("saving", "正在写入人工归集…");
     try {
       const take = model.take_groups.find((item) => item.group_id === groupId);
       // One group may span several script lines. Adding a line preserves previously
       // confirmed human placements, including an inherited placement on a split Take.
       const existing = addedSegmentIds.length && take?.effective_mapping.source === "human" ? take.effective_mapping : undefined;
       const segmentIds = [...new Set([...(existing?.script_segment_ids ?? []), ...addedSegmentIds])];
-      await connection.setGroupPlacement(project.project_id, {
+      const saved = await connection.setGroupPlacement(project.project_id, {
         groupId,
         actor,
-        expectedRevision: model.revisions.review,
+        expectedRevision: reviewRevisionRef.current ?? model.revisions.review,
         episodeIds: [...new Set([...(existing?.episode_ids ?? []), ...episodeIds])],
         scriptSegmentIds: segmentIds,
         interaction,
         sourceSurface,
         sourceClipId: sourceClipId ?? (groupId === selectedGroupId ? selectedClipId ?? undefined : undefined),
       });
+      if (typeof saved?.revision === "number") reviewRevisionRef.current = saved.revision;
       const label = take ? takeDisplayLabel(take) : "Take";
       const summary = sourceSurface === "desktop-script-action-dialogue" ? `已确认 ${label} 同时拍到动作与台词` : segmentIds.length
         ? `已人工归集 ${label} → 当前剧本段`
         : `已人工粗归集 ${label} → ${episodeIds.map(episodeLabel).join(" / ")}`;
       // 写入已落库；随后的只读刷新失败不能改写成功结果，只报告刷新失败。
       setWriteState("idle");
-      setWriteMessage(summary);
+      showToast("info", summary);
       try {
         await refreshSelectionAfterWrite(groupId);
       } catch {
-        setWriteMessage(`${summary}；界面刷新失败，请手动刷新核对状态。`);
+        showToast("error", `${summary}；界面刷新失败，请手动刷新核对状态。`);
       }
     } catch (error) {
       setWriteState("error");
       if (reviewWriteNeedsRefresh(error)) {
         try {
           await refresh();
-          setWriteMessage("制作状态已变化并刷新；请重新操作。");
+          showToast("error", "制作状态已变化并刷新；请重新操作。");
         } catch {
-          setWriteMessage(reviewModelErrorMessage(error));
+          showToast("error", reviewModelErrorMessage(error));
         }
       } else {
-        setWriteMessage(reviewModelErrorMessage(error));
+        showToast("error", reviewModelErrorMessage(error));
       }
     } finally {
       setDraggingGroupId(null);
@@ -596,41 +931,184 @@ export function ScriptWorkspace({
       }} />;
   }
 
+  async function applyExclusions(takes: ReviewTakeGroup[], excluded: boolean, advanceAfter = false): Promise<void> {
+    if (!model || !takes.length) return;
+    if (!actor.trim()) {
+      requestCurrentOperator();
+      setWriteState("error");
+      showToast("error", "先填写审核昵称，再写入排除状态。");
+      return;
+    }
+    const targetIds = new Set(takes.map((item) => item.group_id));
+    const currentList = drawerView === "excluded" ? poolTakes : drawerView === "segment" ? auditionTakes : poolTakes;
+    let nextCandidate: ReviewTakeGroup | null = null;
+    if (advanceAfter || (selectedGroupId && targetIds.has(selectedGroupId))) {
+      const anchorIdx = currentList.findIndex((item) => item.group_id === selectedGroupId || targetIds.has(item.group_id));
+      if (anchorIdx >= 0) {
+        nextCandidate = currentList.slice(anchorIdx + 1).find((item) => !targetIds.has(item.group_id))
+          ?? [...currentList.slice(0, anchorIdx)].reverse().find((item) => !targetIds.has(item.group_id))
+          ?? null;
+      }
+    }
+
+    setOptimisticExcluded((prev) => {
+      const next = { ...prev };
+      for (const item of takes) next[item.group_id] = excluded;
+      return next;
+    });
+    setCheckedGroupIds((prev) => {
+      const next = new Set(prev);
+      for (const id of targetIds) next.delete(id);
+      return next;
+    });
+    if (advanceAfter || (selectedGroupId && targetIds.has(selectedGroupId))) {
+      setSelectedGroupId(nextCandidate?.group_id ?? null);
+      setSelectedClipId(nextCandidate?.angles[0]?.clip_id ?? null);
+      if (nextCandidate) setAutoPlayNonce((n) => n + 1);
+    }
+
+    const label = takes.length === 1 ? takeDisplayLabel(takes[0]) : `${takes.length} 条 Take`;
+    setWriteState("saving");
+    showToast("saving", excluded ? `正在排除 ${label}…` : `正在恢复 ${label}…`);
+
+    try {
+      let currentRev = reviewRevisionRef.current ?? model.revisions.review;
+      for (const item of takes) {
+        const saved = await connection.setGroupExclusion(project.project_id, {
+          groupId: item.group_id,
+          actor,
+          excluded,
+          expectedRevision: currentRev,
+          sourceSurface: "desktop-script-pool",
+          sourceClipId: item.angles[0]?.clip_id,
+        });
+        if (typeof saved?.revision === "number") {
+          currentRev = saved.revision;
+        } else if (typeof currentRev === "number") {
+          currentRev += 1;
+        }
+      }
+      reviewRevisionRef.current = currentRev;
+      const summary = excluded ? `已排除 ${label}` : `已恢复 ${label} 到待归集`;
+      setWriteState("idle");
+      showToast("info", summary, {
+        label: "撤销",
+        action: () => void applyExclusions(takes, !excluded, false),
+      });
+      try {
+        await refresh();
+      } catch {
+        showToast("error", `${summary}；界面刷新失败，请手动刷新核对状态。`);
+      } finally {
+        setOptimisticExcluded((prev) => {
+          const next = { ...prev };
+          for (const id of targetIds) delete next[id];
+          return next;
+        });
+      }
+    } catch (error) {
+      setOptimisticExcluded((prev) => {
+        const next = { ...prev };
+        for (const id of targetIds) delete next[id];
+        return next;
+      });
+      setWriteState("error");
+      if (reviewWriteNeedsRefresh(error)) {
+        try {
+          await refresh();
+          showToast("error", "制作状态已变化并刷新；请重新操作。");
+        } catch {
+          showToast("error", reviewModelErrorMessage(error));
+        }
+      } else {
+        showToast("error", reviewModelErrorMessage(error));
+      }
+    }
+  }
+
+  async function placeTakesBatch(takes: ReviewTakeGroup[]): Promise<void> {
+    if (!model || !selectedBlock || !takes.length) return;
+    if (takes.length === 1) {
+      await placeTakeOnSelectedBlock(takes[0]);
+      return;
+    }
+    if (!actor.trim()) {
+      requestCurrentOperator();
+      setWriteState("error");
+      showToast("error", "先填写审核昵称，再写入人工归集。");
+      return;
+    }
+    setWriteState("saving");
+    showToast("saving", `正在批量归集 ${takes.length} 条 Take…`);
+    try {
+      let currentRev = reviewRevisionRef.current ?? model.revisions.review;
+      for (const take of takes) {
+        const existing = take.effective_mapping.source === "human" ? take.effective_mapping : undefined;
+        const segmentIds = [...new Set([...(existing?.script_segment_ids ?? []), selectedBlock.segment_id])];
+        const episodeIds = [...new Set([...(existing?.episode_ids ?? []), ...(selectedBlock.episode > 0 ? [selectedBlock.episode] : [])])];
+        const saved = await connection.setGroupPlacement(project.project_id, {
+          groupId: take.group_id,
+          actor,
+          expectedRevision: currentRev,
+          episodeIds,
+          scriptSegmentIds: segmentIds,
+          interaction: "click",
+          sourceSurface: "desktop-script-pool-batch",
+          sourceClipId: take.angles[0]?.clip_id,
+        });
+        if (typeof saved?.revision === "number") {
+          currentRev = saved.revision;
+        } else if (typeof currentRev === "number") {
+          currentRev += 1;
+        }
+      }
+      reviewRevisionRef.current = currentRev;
+      setCheckedGroupIds(new Set());
+      setWriteState("idle");
+      showToast("info", `已批量归集 ${takes.length} 条 Take → 当前剧本段`);
+      await refresh();
+    } catch (error) {
+      setWriteState("error");
+      showToast("error", reviewModelErrorMessage(error));
+    }
+  }
+
   async function clearPlacement(): Promise<void> {
     if (!selectedTake || !model) return;
     if (!actor.trim()) {
       requestCurrentOperator();
       setWriteState("error");
-      setWriteMessage("先填写审核昵称，再清除人工归集。");
+      showToast("error", "先填写审核昵称，再清除人工归集。");
       return;
     }
     setWriteState("saving");
     try {
-      await connection.clearGroupPlacement(project.project_id, {
+      const saved = await connection.clearGroupPlacement(project.project_id, {
         groupId: selectedTake.group_id,
         actor,
-        expectedRevision: model.revisions.review,
+        expectedRevision: reviewRevisionRef.current ?? model.revisions.review,
         sourceSurface: "desktop-script",
       });
+      if (typeof saved?.revision === "number") reviewRevisionRef.current = saved.revision;
       const summary = `已清除 ${takeDisplayLabel(selectedTake)} 的人工归集；自动状态未改动。`;
       setWriteState("idle");
-      setWriteMessage(summary);
+      showToast("info", summary);
       try {
         await refreshSelectionAfterWrite(selectedTake.group_id);
       } catch {
-        setWriteMessage(`${summary}；界面刷新失败，请手动刷新核对状态。`);
+        showToast("error", `${summary}；界面刷新失败，请手动刷新核对状态。`);
       }
     } catch (error) {
       setWriteState("error");
       if (reviewWriteNeedsRefresh(error)) {
         try {
           await refresh();
-          setWriteMessage("制作状态已变化并刷新；请重新操作。");
+          showToast("error", "制作状态已变化并刷新；请重新操作。");
         } catch {
-          setWriteMessage(reviewModelErrorMessage(error));
+          showToast("error", reviewModelErrorMessage(error));
         }
       } else {
-        setWriteMessage(reviewModelErrorMessage(error));
+        showToast("error", reviewModelErrorMessage(error));
       }
     }
   }
@@ -638,15 +1116,15 @@ export function ScriptWorkspace({
   async function previewRoughPlacement(): Promise<void> {
     if (!roughText.trim()) return;
     setWriteState("saving");
-    setWriteMessage("正在解析批量归集范围…");
+    showToast("saving", "正在解析批量归集范围…");
     try {
       const preview = await roughPlacement.preview(project.project_id, roughText);
       setRoughPreview(preview);
       setWriteState("idle");
-      setWriteMessage(`已识别 ${preview.plans.length} 段范围；确认前不会写入。`);
+      showToast("info", `已识别 ${preview.plans.length} 段范围；确认前不会写入。`);
     } catch (error) {
       setWriteState("error");
-      setWriteMessage(reviewModelErrorMessage(error));
+      showToast("error", reviewModelErrorMessage(error));
     }
   }
 
@@ -654,31 +1132,31 @@ export function ScriptWorkspace({
     if (!model || !roughPreview || !actor.trim()) {
       if (!actor.trim()) requestCurrentOperator();
       setWriteState("error");
-      setWriteMessage("先预览批量归集并填写审核昵称。");
+      showToast("error", "先预览批量归集并填写审核昵称。");
       return;
     }
     setWriteState("saving");
-    setWriteMessage("正在确认批量归集…");
+    showToast("saving", "正在确认批量归集…");
     try {
-      const result = await roughPlacement.apply(project.project_id, roughText, actor, model.revisions.review);
+      const result = await roughPlacement.apply(project.project_id, roughText, actor, reviewRevisionRef.current ?? model.revisions.review);
       const summary = `已批量归集 ${result.resolved_groups} 个 Take`;
       setRoughPreview(null);
       setWriteState("idle");
-      setWriteMessage(summary);
+      showToast("info", summary);
       try {
         await refresh();
       } catch {
-        setWriteMessage(`${summary}；界面刷新失败，请手动刷新核对状态。`);
+        showToast("error", `${summary}；界面刷新失败，请手动刷新核对状态。`);
       }
-      setDrawerOpen(false);
+      setDrawerView("pool");
     } catch (error) {
       setWriteState("error");
       if (reviewWriteNeedsRefresh(error)) {
         await refresh().catch(() => null);
         setRoughPreview(null);
-        setWriteMessage("制作状态已变化，预览已作废；请重新预览后确认。");
+        showToast("error", "制作状态已变化，预览已作废；请重新预览后确认。");
       } else {
-        setWriteMessage(reviewModelErrorMessage(error));
+        showToast("error", reviewModelErrorMessage(error));
       }
     }
   }
@@ -734,42 +1212,116 @@ export function ScriptWorkspace({
     return clipStem ? `#${seq} · ${clipStem}` : `#${seq}`;
   }
 
-  function renderPoolCard(take: ReviewTakeGroup): ReactNode {
-    const record = slateRecordForTake(slateBoard, take);
-    const placeableSelected = Boolean(selectedBlock && isPlaceableScriptBlock(selectedBlock));
-    const displayLabel = poolTakeLabel(take);
-    return (
-      <article
-        className="script-pool-card"
-        key={take.group_id}
-        draggable
-        onDragStart={(event) => beginDrag(event, take.group_id)}
-        onDragEnd={() => setDraggingGroupId(null)}
-        aria-label={`${displayLabel} · 待归集`}
-      >
-        <header className="script-pool-card-heading">
-          <div><strong>{displayLabel}</strong><span>{take.duration.toFixed(1)}s</span></div>
-          {record ? <ScriptSlateLinkage record={record} groupId={take.group_id} clipId={take.angles[0]?.clip_id} scriptSegmentId={selectedScriptSegmentId} onOpenSlate={onOpenSlate} /> : null}
-        </header>
-        <div className="script-pool-camera-list" aria-label={`${displayLabel} 机位素材`}>
-          {take.angles.map((angle) => {
-            const camera = cameraPresentation(angle.camera);
-            return (
-              <span className="script-pool-camera" data-camera-tone={camera.tone} key={angle.clip_id} title={angle.name}>
-                <strong>{camera.label}</strong><span>{angle.name || "未命名素材"} · {(angle.duration ?? take.duration).toFixed(1)}s</span>
-              </span>
-            );
-          })}
-        </div>
-        <p className="script-pool-transcript">{take.transcript.text || "无可靠对白"}</p>
-        <div className="script-pool-actions">
-          <button type="button" disabled={!placeableSelected || writeState === "saving"} onClick={() => void placeTakeOnSelectedBlock(take)}>挂到当前段</button>
-          <button type="button" className="secondary" onClick={() => selectTake(take, true)}>预览</button>
-          {record && onOpenSlate ? <button type="button" className="secondary" onClick={() => onOpenSlate(take.group_id, take.angles[0]?.clip_id ?? null, selectedScriptSegmentId)}>场记</button> : null}
-        </div>
-      </article>
-    );
+  function handleToggleCheck(groupId: string, index: number, shiftKey: boolean): void {
+    setCheckedGroupIds((prev) => {
+      const next = new Set(prev);
+      if (shiftKey && lastCheckedIndexRef.current !== null && lastCheckedIndexRef.current !== index) {
+        const start = Math.min(lastCheckedIndexRef.current, index);
+        const end = Math.max(lastCheckedIndexRef.current, index);
+        const shouldCheck = !prev.has(groupId);
+        for (let i = start; i <= end; i += 1) {
+          const item = poolTakes[i];
+          if (!item) continue;
+          if (shouldCheck) next.add(item.group_id);
+          else next.delete(item.group_id);
+        }
+      } else {
+        if (next.has(groupId)) next.delete(groupId);
+        else next.add(groupId);
+      }
+      lastCheckedIndexRef.current = index;
+      return next;
+    });
   }
+
+  const activeListTakes = drawerView === "segment" ? auditionTakes : poolTakes;
+  const activePreviewTake = useMemo(() => {
+    if (selectedTake) return selectedTake;
+    return activeListTakes[0] ?? null;
+  }, [activeListTakes, selectedTake]);
+
+  const activePreviewIndex = activePreviewTake
+    ? activeListTakes.findIndex((item) => item.group_id === activePreviewTake.group_id)
+    : -1;
+
+  useEffect(() => {
+    if (!drawerOpen || (drawerView !== "pool" && drawerView !== "segment" && drawerView !== "excluded")) return;
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const target = event.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)) {
+        return;
+      }
+      if (event.key === "ArrowDown" || event.key === "j" || event.key === "J") {
+        if (!activeListTakes.length) return;
+        event.preventDefault();
+        const nextIdx = activePreviewIndex >= 0 ? Math.min(activeListTakes.length - 1, activePreviewIndex + 1) : 0;
+        const nextTake = activeListTakes[nextIdx];
+        if (nextTake) selectTake(nextTake, true);
+        return;
+      }
+      if (event.key === "ArrowUp" || event.key === "k" || event.key === "K") {
+        if (!activeListTakes.length) return;
+        event.preventDefault();
+        const prevIdx = activePreviewIndex >= 0 ? Math.max(0, activePreviewIndex - 1) : 0;
+        const prevTake = activeListTakes[prevIdx];
+        if (prevTake) selectTake(prevTake, true);
+        return;
+      }
+      if (event.key === " ") {
+        if (previewPlaybackRef.current) {
+          event.preventDefault();
+          previewPlaybackRef.current.togglePlay();
+          return;
+        }
+        const video = previewVideoRef.current;
+        if (!video) return;
+        event.preventDefault();
+        if (video.paused) void video.play()?.catch(() => undefined);
+        else video.pause();
+        return;
+      }
+      if (/^[1-4]$/.test(event.key) && activePreviewTake) {
+        event.preventDefault();
+        if (previewPlaybackRef.current) {
+          previewPlaybackRef.current.selectSlot(Number(event.key) - 1);
+        } else {
+          const angle = activePreviewTake.angles[Number(event.key) - 1];
+          if (angle) setSelectedClipId(angle.clip_id);
+        }
+        return;
+      }
+      if ((event.key === "x" || event.key === "X") && drawerView !== "excluded") {
+        const targets = checkedGroupIds.size > 0
+          ? poolTakes.filter((item) => checkedGroupIds.has(item.group_id))
+          : activePreviewTake ? [activePreviewTake] : [];
+        if (targets.length) {
+          event.preventDefault();
+          void applyExclusions(targets, true, true);
+        }
+        return;
+      }
+      if ((event.key === "r" || event.key === "R") && drawerView === "excluded") {
+        const targets = checkedGroupIds.size > 0
+          ? poolTakes.filter((item) => checkedGroupIds.has(item.group_id))
+          : activePreviewTake ? [activePreviewTake] : [];
+        if (targets.length) {
+          event.preventDefault();
+          void applyExclusions(targets, false, true);
+        }
+        return;
+      }
+      if (event.key === "Enter" && drawerView !== "excluded") {
+        if (target && (target.tagName === "BUTTON" || target.tagName === "A" || target.tagName === "SUMMARY")) return;
+        if (activePreviewTake && selectedBlock && isPlaceableScriptBlock(selectedBlock)) {
+          event.preventDefault();
+          void placeTakeOnSelectedBlock(activePreviewTake);
+        }
+      }
+    }
+    globalThis.addEventListener("keydown", onKeyDown);
+    return () => globalThis.removeEventListener("keydown", onKeyDown);
+  });
 
   if (loadState !== "ready" || !model) {
     return (
@@ -917,9 +1469,11 @@ export function ScriptWorkspace({
         <span className={episodeStats.attention ? "needs-attention" : ""}><strong>{episodeStats.attention}</strong>需处理</span>
       </div>
 
-      {writeMessage ? <div className={`write-status write-${writeState}`}>{writeMessage}</div> : null}
-
-      <div className={"script-split-workbench" + (drawerOpen ? "" : " is-alignment-collapsed")} ref={splitWorkbenchRef}>
+      <div
+        className={`script-split-workbench${drawerOpen ? "" : " is-alignment-collapsed"}${resizingAlignment ? " is-resizing" : ""}`}
+        ref={splitWorkbenchRef}
+        style={drawerOpen ? { "--script-alignment-width": `${alignmentWidth}px` } as CSSProperties : undefined}
+      >
         <main className="script-primary-canvas">
           {visibleEpisode && visibleEpisode.scenes.length ? (
             <ScriptEpisodeView
@@ -951,47 +1505,364 @@ export function ScriptWorkspace({
           ) : <p className="empty-copy">当前搜索 / 显示模式下没有剧本段。</p>}
         </main>
 
-        <aside className={"script-alignment-pane" + (drawerOpen ? "" : " is-collapsed")} aria-label="剧本素材对齐">
+        {drawerOpen ? (
+          <div
+            className="script-split-grip"
+            role="separator"
+            aria-label="调整剧本素材对齐栏宽度"
+            aria-orientation="vertical"
+            aria-valuemin={SCRIPT_ALIGNMENT_MIN_WIDTH}
+            aria-valuemax={maxAlignmentWidth()}
+            aria-valuenow={alignmentWidth}
+            tabIndex={0}
+            title="左右拖动调节右栏宽度，双击恢复默认"
+            onDoubleClick={() => updateAlignmentWidth(SCRIPT_ALIGNMENT_DEFAULT_WIDTH, true)}
+            onPointerDown={(event) => {
+              if (event.button !== 0) return;
+              event.preventDefault();
+              event.currentTarget.focus();
+              alignmentResizeStartRef.current = { x: event.clientX, width: alignmentWidth };
+              setResizingAlignment(true);
+            }}
+            onKeyDown={(event) => {
+              const next = event.key === "ArrowLeft" ? alignmentWidth + 20
+                : event.key === "ArrowRight" ? alignmentWidth - 20
+                  : event.key === "Home" ? SCRIPT_ALIGNMENT_MIN_WIDTH
+                    : event.key === "End" ? maxAlignmentWidth()
+                      : null;
+              if (next === null) return;
+              event.preventDefault();
+              event.stopPropagation();
+              updateAlignmentWidth(next, true);
+            }}
+          />
+        ) : null}
+
+        <aside
+          ref={alignmentPaneRef}
+          className={"script-alignment-pane" + (drawerOpen ? "" : " is-collapsed") + (resizingDock ? " is-resizing-dock" : "")}
+          style={dockTileHeight !== null ? ({ "--script-dock-tile-h": `${dockTileHeight}px` } as CSSProperties) : undefined}
+          aria-label="剧本素材对齐"
+        >
           {!drawerOpen ? (
             <button type="button" className="script-alignment-reopen" onClick={() => setDrawerOpen(true)}>展开素材对齐</button>
           ) : (
             <>
               <header className="script-alignment-heading">
-                <div><span>剧本素材对齐</span><strong>{drawerView === "detail" && selectedTake ? takeDisplayLabel(selectedTake) : drawerView === "batch" ? "批量归集" : selectedBlock ? "当前剧本段" : "待归集素材"}</strong></div>
+                <strong>
+                  {drawerView === "batch"
+                    ? "批量归集"
+                    : drawerView === "excluded"
+                      ? "已排除素材"
+                      : "剧本素材对齐"}
+                </strong>
                 <button type="button" className="secondary" onClick={() => setDrawerOpen(false)} aria-label="收起剧本素材对齐">收起</button>
               </header>
+
+              <div className="script-alignment-body">
+              {drawerView !== "batch" && selectedBlock ? (
+                <div className="script-target-anchor" aria-label="当前目标剧本段">
+                  <span className={`script-target-badge${isPlaceableScriptBlock(selectedBlock) ? "" : " is-muted"}`}>
+                    {isPlaceableScriptBlock(selectedBlock) ? "目标段" : "非可挂段"}
+                  </span>
+                  <div className="script-target-copy">
+                    <strong>{selectedBlock.speaker || (selectedBlock.type === "action" ? "动作" : "剧本段")}</strong>
+                    <p title={selectedBlock.raw_text || selectedBlock.text || "—"}>{selectedBlock.raw_text || selectedBlock.text || "—"}</p>
+                  </div>
+                  <span className="script-target-count">已挂 {selectedMappedTakeIds.length}</span>
+                </div>
+              ) : null}
+
               <nav className="script-alignment-tabs" aria-label="剧本素材对齐视图">
-                <button type="button" className={drawerView === "pool" ? "is-active" : ""} onClick={() => setDrawerView("pool")}>待归集 <strong>{unmappedTakes.length}</strong></button>
-                <button type="button" className={drawerView === "segment" ? "is-active" : ""} onClick={() => setDrawerView("segment")}>当前段 <strong>{selectedMappedTakeIds.length + selectedCandidateTakeIds.length}</strong></button>
-                <button type="button" className={drawerView === "batch" ? "is-active" : ""} onClick={() => setDrawerView("batch")}>批量归集</button>
+                <button type="button" className={drawerView === "pool" ? "is-active" : ""} onClick={() => {
+                  setDrawerView("pool");
+                  setCheckedGroupIds(new Set());
+                  if (!selectedTake || !unmappedTakes.some((t) => t.group_id === selectedTake.group_id)) {
+                    const first = unmappedTakes[0] ?? null;
+                    setSelectedGroupId(first?.group_id ?? null);
+                    setSelectedClipId(first?.angles[0]?.clip_id ?? null);
+                  }
+                }}>待归集 <strong>{unmappedTakes.length}</strong></button>
+                <button type="button" className={drawerView === "segment" ? "is-active" : ""} onClick={() => {
+                  setDrawerView("segment");
+                  setCheckedGroupIds(new Set());
+                  if (!selectedTake || !auditionTakes.some((t) => t.group_id === selectedTake.group_id)) {
+                    const first = auditionTakes[0] ?? null;
+                    setSelectedGroupId(first?.group_id ?? null);
+                    setSelectedClipId(first?.angles[0]?.clip_id ?? null);
+                  }
+                }}>当前段 <strong>{selectedMappedTakeIds.length + selectedCandidateTakeIds.length}</strong></button>
+                <button type="button" className={drawerView === "excluded" ? "is-active" : ""} onClick={() => {
+                  setDrawerView("excluded");
+                  setCheckedGroupIds(new Set());
+                  if (!selectedTake || !excludedTakes.some((t) => t.group_id === selectedTake.group_id)) {
+                    const first = excludedTakes[0] ?? null;
+                    setSelectedGroupId(first?.group_id ?? null);
+                    setSelectedClipId(first?.angles[0]?.clip_id ?? null);
+                  }
+                }}>已排除 <strong>{excludedTakes.length}</strong></button>
               </nav>
 
-              {drawerView === "pool" ? (
-                <section className="script-pool-panel" aria-label="待归集素材">
+              {drawerView !== "batch" ? (() => {
+                const previewTake = activePreviewTake;
+                const previewSlate = previewTake ? slateRecordForTake(slateBoard, previewTake) : null;
+                const previewExcluded = previewTake ? isTakeExcluded(previewTake) : false;
+                const previewMappedHere = Boolean(
+                  previewTake
+                  && selectedBlock
+                  && previewTake.effective_mapping.script_segment_ids.includes(selectedBlock.segment_id),
+                );
+                const canPlacePreview = Boolean(selectedBlock && isPlaceableScriptBlock(selectedBlock));
+                const previewAngle = previewTake?.angles.find((a) => a.clip_id === selectedClipId) ?? previewTake?.angles[0] ?? null;
+                const canClearPreview = Boolean(
+                  previewTake
+                  && previewTake.effective_mapping.source === "human"
+                  && !previewTake.effective_mapping.inherited,
+                );
+                return (
+                  <ScriptPreviewDock
+                    baseUrl={baseUrl}
+                    connection={connection}
+                    projectId={project.project_id}
+                    take={previewTake}
+                    selectedClipId={previewAngle?.clip_id ?? null}
+                    playbackFocus={playbackFocus}
+                    listIndex={activePreviewIndex}
+                    listCount={activeListTakes.length}
+                    collapsed={dockCollapsed}
+                    onToggleCollapsed={() => setDockCollapsed((v) => !v)}
+                    expandedVideo={dockExpandedVideo}
+                    onToggleExpandedVideo={() => {
+                      updateDockTileHeight(null, true);
+                      setDockExpandedVideo((v) => !v);
+                    }}
+                    autoPlayOnStep={autoPlayOnStep}
+                    onToggleAutoPlayOnStep={() => setAutoPlayOnStep((v) => !v)}
+                    autoPlayNonce={autoPlayNonce}
+                    isSegmentMode={drawerView === "segment"}
+                    auditionAutoAdvance={auditionAutoAdvance}
+                    onToggleAuditionAutoAdvance={() => setAuditionAutoAdvance((v) => !v)}
+                    onAuditionStepNext={() => {
+                      if (activeListTakes.length <= 1) return;
+                      const nextIdx = (Math.max(0, activePreviewIndex) + 1) % activeListTakes.length;
+                      const nextTake = activeListTakes[nextIdx];
+                      if (nextTake) selectTake(nextTake, true);
+                    }}
+                    videoRef={previewVideoRef}
+                    playbackControlRef={previewPlaybackRef}
+                    isExcluded={previewExcluded}
+                    isMappedToSelectedBlock={previewMappedHere}
+                    canPlaceOnSelectedBlock={canPlacePreview}
+                    placeLabel={previewTake && actionTakes?.has(previewTake.group_id) ? "仅关联当前动作" : "挂到当前段"}
+                    canClearPlacement={canClearPreview}
+                    saving={writeState === "saving"}
+                    displayLabel={previewTake ? poolTakeLabel(previewTake) : ""}
+                    slateLinkage={previewTake && previewSlate ? (
+                      <ScriptSlateLinkage
+                        record={previewSlate}
+                        groupId={previewTake.group_id}
+                        clipId={previewAngle?.clip_id ?? null}
+                        scriptSegmentId={selectedScriptSegmentId}
+                        onOpenSlate={onOpenSlate}
+                      />
+                    ) : null}
+                    actionDialogue={previewTake ? actionDialoguePlacement(previewTake, previewAngle?.clip_id ?? null) : null}
+                    assignmentDecision={previewTake && selectedBlock && previewMappedHere ? (
+                      <ScriptAssignmentDecision
+                        baseUrl={baseUrl}
+                        projectId={project.project_id}
+                        groupId={previewTake.group_id}
+                        segmentId={selectedBlock.segment_id}
+                        actor={actor}
+                        onDecisionChange={refresh}
+                      />
+                    ) : null}
+                    roles={previewTake ? extractTakeRoles(previewTake) : []}
+                    clipRoles={previewTake ? (clipId) => rolesForClip(previewTake, clipId) : undefined}
+                    scriptCharacters={orderedScriptCharacters}
+                    castAlbumRoles={castAlbumRoles}
+                    hasAnyProjectIdentities={hasAnyProjectIdentities}
+                    identityTaskState={identityTaskState}
+                    onConfirmIdentity={confirmTakeIdentity}
+                    onAddToCastAlbum={addFaceToCastAlbum}
+                    onOpenIdentity={onOpenIdentity}
+                    onRunIdentityIndex={() => void runIdentityIndex()}
+                    onRefreshIdentities={() => void refresh()}
+                    onSelectClip={(clipId) => setSelectedClipId(clipId)}
+                    onPrev={() => {
+                      if (activeListTakes.length <= 1) return;
+                      const prevIdx = activePreviewIndex > 0 ? activePreviewIndex - 1 : activeListTakes.length - 1;
+                      const prevTake = activeListTakes[prevIdx];
+                      if (prevTake) selectTake(prevTake, true);
+                    }}
+                    onNext={() => {
+                      if (activeListTakes.length <= 1) return;
+                      const nextIdx = (Math.max(-1, activePreviewIndex) + 1) % activeListTakes.length;
+                      const nextTake = activeListTakes[nextIdx];
+                      if (nextTake) selectTake(nextTake, true);
+                    }}
+                    onPlace={() => { if (previewTake) void placeTakeOnSelectedBlock(previewTake); }}
+                    onExclude={() => { if (previewTake) void applyExclusions([previewTake], true, true); }}
+                    onRestore={() => { if (previewTake) void applyExclusions([previewTake], false, true); }}
+                    onClearPlacement={() => { void clearPlacement(); }}
+                    onOpenReview={previewTake && onOpenReview ? () => onOpenReview(previewTake.group_id, previewAngle?.clip_id ?? null, selectedScriptSegmentId) : undefined}
+                    onOpenSlate={previewTake && previewSlate && onOpenSlate ? () => onOpenSlate(previewTake.group_id, previewAngle?.clip_id ?? null, selectedScriptSegmentId) : undefined}
+                  />
+                );
+              })() : null}
+
+              {drawerView !== "batch" && !dockCollapsed ? (
+                <div
+                  className="script-dock-resize-grip"
+                  role="separator"
+                  aria-label="上下拖动调节看片区与素材列表高度"
+                  aria-orientation="horizontal"
+                  aria-valuemin={SCRIPT_DOCK_TILE_MIN_HEIGHT}
+                  aria-valuemax={SCRIPT_DOCK_TILE_MAX_HEIGHT}
+                  aria-valuenow={dockTileHeight ?? (dockExpandedVideo ? 248 : 120)}
+                  tabIndex={0}
+                  title="上下拖动调节看片区高度，双击恢复默认"
+                  onDoubleClick={() => updateDockTileHeight(null, true)}
+                  onPointerDown={(event) => {
+                    if (event.button !== 0) return;
+                    event.preventDefault();
+                    event.currentTarget.focus();
+                    const pane = alignmentPaneRef.current;
+                    const sampleTile = pane?.querySelector<HTMLElement>(".script-dock-tile, .script-dock-single-frame, .script-dock-video");
+                    const measured = sampleTile?.getBoundingClientRect().height ?? 0;
+                    const baseHeight = measured >= 40 ? measured : (dockTileHeight ?? (dockExpandedVideo ? 248 : 120));
+                    const isFourCamGrid = Boolean(pane?.querySelector('.script-dock-multicam-grid[data-cam-count="4"]'));
+                    dockResizeStartRef.current = {
+                      y: event.clientY,
+                      height: baseHeight,
+                      factor: isFourCamGrid ? 2 : 1,
+                    };
+                    setResizingDock(true);
+                  }}
+                  onKeyDown={(event) => {
+                    const current = dockTileHeight ?? (dockExpandedVideo ? 248 : 120);
+                    const next = event.key === "ArrowDown" ? current + 18
+                      : event.key === "ArrowUp" ? current - 18
+                        : event.key === "Home" ? SCRIPT_DOCK_TILE_MIN_HEIGHT
+                          : event.key === "End" ? SCRIPT_DOCK_TILE_MAX_HEIGHT
+                            : null;
+                    if (next === null) return;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    updateDockTileHeight(next, true);
+                  }}
+                />
+              ) : null}
+
+              {drawerView === "pool" || drawerView === "excluded" ? (
+                <section className="script-pool-panel" aria-label={drawerView === "excluded" ? "已排除素材" : "待归集素材"}>
                   <div className="script-pool-controls">
                     <input
                       className="script-candidate-search"
                       type="search"
                       value={poolQuery}
                       onChange={(event) => setPoolQuery(event.target.value)}
-                      placeholder="搜索文件名、对白、场记"
-                      aria-label="搜索待归集素材"
+                      placeholder={drawerView === "excluded" ? "搜索已排除文件名、对白、场记" : "搜索文件名、对白、场记"}
+                      aria-label={drawerView === "excluded" ? "搜索已排除素材" : "搜索待归集素材"}
                     />
-                    {selectedSceneKey && scenePoolCount > 0 ? (
-                      <button type="button" className={"script-scene-filter" + (poolSceneOnly ? " is-active" : "")} aria-pressed={poolSceneOnly} onClick={() => setPoolSceneOnly((value) => !value)}>
-                        仅看本场记 ({scenePoolCount})
-                      </button>
-                    ) : null}
+                    <div className="script-pool-filters">
+                      <label className="script-pool-select-all">
+                        <input
+                          type="checkbox"
+                          checked={poolTakes.length > 0 && poolTakes.every((item) => checkedGroupIds.has(item.group_id))}
+                          onChange={(event) => {
+                            if (event.target.checked) {
+                              setCheckedGroupIds(new Set(poolTakes.map((item) => item.group_id)));
+                            } else {
+                              setCheckedGroupIds(new Set());
+                            }
+                          }}
+                        />
+                        <span>全选</span>
+                      </label>
+                      {drawerView === "pool" && selectedSceneKey && scenePoolCount > 0 ? (
+                        <button type="button" className={"script-scene-filter" + (poolSceneOnly ? " is-active" : "")} aria-pressed={poolSceneOnly} onClick={() => setPoolSceneOnly((value) => !value)}>
+                          本场记 ({scenePoolCount})
+                        </button>
+                      ) : null}
+                      {drawerView === "pool" && noDialoguePoolCount > 0 ? (
+                        <button type="button" className={"script-scene-filter" + (poolFilterNoDialogue ? " is-active" : "")} aria-pressed={poolFilterNoDialogue} onClick={() => setPoolFilterNoDialogue((value) => !value)}>
+                          无对白 ({noDialoguePoolCount})
+                        </button>
+                      ) : null}
+                      {drawerView === "pool" && shortPoolCount > 0 ? (
+                        <button type="button" className={"script-scene-filter" + (poolFilterShort ? " is-active" : "")} aria-pressed={poolFilterShort} onClick={() => setPoolFilterShort((value) => !value)}>
+                          &lt;5s ({shortPoolCount})
+                        </button>
+                      ) : null}
+                      {drawerView === "pool" && suggestedBlockRole ? (
+                        <button
+                          type="button"
+                          className={"script-scene-filter" + (poolRoleFilter === suggestedBlockRole.name ? " is-active" : "")}
+                          aria-pressed={poolRoleFilter === suggestedBlockRole.name}
+                          onClick={() => setPoolRoleFilter((cur) => (cur === suggestedBlockRole.name ? "" : suggestedBlockRole.name))}
+                        >
+                          含「{suggestedBlockRole.name}」 ({suggestedBlockRole.count})
+                        </button>
+                      ) : null}
+                      {drawerView === "pool" && recognizedRolesInPool.length > 0 ? (
+                        <select
+                          className="script-role-select"
+                          aria-label="按涉及角色筛选"
+                          value={poolRoleFilter}
+                          onChange={(event) => setPoolRoleFilter(event.target.value)}
+                        >
+                          <option value="">全部角色</option>
+                          {recognizedRolesInPool.map((item) => (
+                            <option key={item.name} value={item.name}>{item.name} ({item.count})</option>
+                          ))}
+                        </select>
+                      ) : null}
+                      {drawerView === "pool" && !hasAnyProjectIdentities && model.take_groups.length > 0 ? (
+                        identityTaskState === "submitted" ? (
+                          <button type="button" className="script-scene-filter" onClick={() => void refresh()}>
+                            刷新角色
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="script-scene-filter"
+                            disabled={identityTaskState === "submitting"}
+                            onClick={() => void runIdentityIndex()}
+                          >
+                            {identityTaskState === "submitting" ? "识别中…" : "识别镜头角色"}
+                          </button>
+                        )
+                      ) : null}
+                    </div>
                   </div>
-                  <div className="script-pool-list">
-                    {poolTakes.map(renderPoolCard)}
-                    {!poolTakes.length ? <div className="script-alignment-empty">没有匹配的待归集 Take。</div> : null}
-                  </div>
+                  <ScriptPoolVirtualList
+                    takes={poolTakes}
+                    selectedGroupId={activePreviewTake?.group_id ?? null}
+                    checkedGroupIds={checkedGroupIds}
+                    isExcludedView={drawerView === "excluded"}
+                    canPlaceOnSelectedBlock={Boolean(selectedBlock && isPlaceableScriptBlock(selectedBlock))}
+                    saving={writeState === "saving"}
+                    labelForTake={poolTakeLabel}
+                    rolesForTake={extractTakeRoles}
+                    slateRecordForTake={(take) => slateRecordForTake(slateBoard, take)}
+                    slateSummaryForRecord={(record) => `${slateCoordinates(record)} · ${slateStatusLabel(record)}${record.note.trim() ? ` · ${record.note.trim()}` : ""}`}
+                    onSelect={(take) => selectTake(take, true)}
+                    onToggleCheck={handleToggleCheck}
+                    onPlace={(take) => void placeTakeOnSelectedBlock(take)}
+                    onExclude={(take) => void applyExclusions([take], true, true)}
+                    onRestore={(take) => void applyExclusions([take], false, true)}
+                    onDragBegin={beginDrag}
+                    onDragFinish={() => setDraggingGroupId(null)}
+                  />
                 </section>
               ) : drawerView === "batch" ? (
                 <section className="rough-placement-tool script-batch-panel">
-                  <div className="rough-placement-copy">
+                  <div className="script-batch-header">
                     <strong>按 Take 范围粗归集到集数</strong>
+                    <button type="button" className="secondary" onClick={() => setDrawerView("pool")}>返回待归集</button>
+                  </div>
+                  <div className="rough-placement-copy">
                     <p>例如：1-10 第1集；11-20 第2集。确认前不会写入。</p>
                   </div>
                   <textarea value={roughText} onChange={(event) => { setRoughText(event.target.value); setRoughPreview(null); }} placeholder="1-10 第1集；11-20 第2集" rows={5} />
@@ -1001,71 +1872,74 @@ export function ScriptWorkspace({
                   </div>
                   {roughPreview ? <div className="rough-placement-preview">{roughPreview.plans.map((plan, index) => <span key={plan.take_start + "-" + plan.take_end + "-" + index}>{roughPreviewLabel(plan)}</span>)}</div> : null}
                 </section>
-              ) : drawerView === "segment" ? (
+              ) : (
                 <section className="script-segment-context">
                   {selectedBlock ? (
-                    <>
-                      <div className="script-segment-summary">
-                        <p>{selectedBlock.raw_text || selectedBlock.text || "—"}</p>
-                        <div>
-                          <span><strong>{selectedMappedTakeIds.length}</strong>已归集</span>
-                          <span><strong>{selectedCandidateTakeIds.length}</strong>候选</span>
-                          <span className={selectedBlock.issues.length ? "needs-attention" : ""}><strong>{selectedBlock.issues.length}</strong>问题</span>
-                        </div>
-                      </div>
-                      {activeAuditionTake && auditionTakes.length > 0 ? (
-                        <section className="script-audition-reel" aria-label="当前段试听">
-                          <header className="script-audition-head">
-                            <div><strong>当前段试听</strong><span>{Math.min(auditionIndex + 1, auditionTakes.length)} / {auditionTakes.length} · {takeDisplayLabel(activeAuditionTake)}{activeAuditionAngle ? " · " + activeAuditionAngle.camera + "机" : ""}</span></div>
-                            <label className="script-audition-loop"><input type="checkbox" checked={auditionAutoAdvance} onChange={(event) => setAuditionAutoAdvance(event.target.checked)} />3秒连播</label>
-                          </header>
-                          {activeAuditionUrl ? (
-                            <video ref={auditionVideoRef} key={activeAuditionTake.group_id + ":" + (activeAuditionAngle?.clip_id ?? "")} className="script-audition-video" src={activeAuditionUrl} controls playsInline preload="metadata" onLoadedMetadata={(event) => { const video = event.currentTarget; if (activeAuditionStart > 0 && activeAuditionStart < video.duration) video.currentTime = activeAuditionStart; }} onTimeUpdate={(event) => { if (!auditionAutoAdvance || auditionTakes.length <= 1) return; const video = event.currentTarget; if (!video.paused && video.currentTime - activeAuditionStart >= 3) setAuditionIndex((index) => (index + 1) % auditionTakes.length); }} />
-                          ) : <p className="script-audition-empty">该 Take 当前设备无可播放预览。</p>}
-                          <div className="script-audition-transcript"><span>实际对白</span><p>{activeAuditionTake.transcript.text || "尚未转写实际对白"}</p></div>
-                          {actionDialoguePlacement(activeAuditionTake, activeAuditionAngle?.clip_id ?? null)}
-                          {activeAuditionSlate ? <ScriptSlateLinkage record={activeAuditionSlate} groupId={activeAuditionTake.group_id} clipId={activeAuditionAngle?.clip_id ?? null} scriptSegmentId={selectedBlock.segment_id} onOpenSlate={onOpenSlate} /> : null}
-                          <div className="script-audition-controls">
-                            <button type="button" className="secondary" disabled={auditionTakes.length <= 1} onClick={() => setAuditionIndex((index) => (index - 1 + auditionTakes.length) % auditionTakes.length)}>上一条</button>
-                            <button type="button" className="secondary" disabled={auditionTakes.length <= 1} onClick={() => setAuditionIndex((index) => (index + 1) % auditionTakes.length)}>下一条</button>
-                            {!activeAuditionTake.effective_mapping.script_segment_ids.includes(selectedBlock.segment_id) && <button type="button" disabled={writeState === "saving"} onClick={() => void placeTakeOnSelectedBlock(activeAuditionTake)}>{actionTakes?.has(activeAuditionTake.group_id) ? "仅关联当前动作" : "挂到当前段"}</button>}
-                            {onOpenReview && <button type="button" className="secondary" onClick={() => onOpenReview(activeAuditionTake.group_id, activeAuditionAngle?.clip_id ?? null, selectedBlock.segment_id)}>去审阅看片</button>}
-                          </div>
-                        </section>
-                      ) : null}
-                      {selectedTake && selectedTakeMappedHere ? <ScriptAssignmentDecision baseUrl={baseUrl} projectId={project.project_id} groupId={selectedTake.group_id} segmentId={selectedBlock.segment_id} actor={actor} onDecisionChange={refresh} /> : null}
-                      <div className="script-current-takes">
-                        {auditionTakes.length ? <VirtualTakeList variant="compact" takes={auditionTakes} selectedGroupId={selectedGroupId} onSelect={(take) => selectTake(take, true)} onDragBegin={(groupId) => setDraggingGroupId(groupId)} onDragFinish={() => setDraggingGroupId(null)} detailForTake={(take) => mappingLabel(take)} actionForTake={(take) => actionTakes?.has(take.group_id) || take.effective_mapping.script_segment_ids.includes(selectedBlock.segment_id) ? () => selectTake(take, true) : () => void placeTakeOnSelectedBlock(take)} actionLabelForTake={(take) => actionTakes?.has(take.group_id) ? "核对同拍" : take.effective_mapping.script_segment_ids.includes(selectedBlock.segment_id) ? "预览" : "归集到此段"} /> : <div className="script-alignment-empty">当前段暂无已归集或候选 Take。</div>}
-                      </div>
-                    </>
+                    <div className="script-current-takes">
+                      {auditionTakes.length ? <VirtualTakeList variant="compact" takes={auditionTakes} selectedGroupId={selectedGroupId} onSelect={(take) => selectTake(take, true)} onDragBegin={(groupId) => setDraggingGroupId(groupId)} onDragFinish={() => setDraggingGroupId(null)} detailForTake={(take) => mappingLabel(take)} actionForTake={(take) => actionTakes?.has(take.group_id) || take.effective_mapping.script_segment_ids.includes(selectedBlock.segment_id) ? () => selectTake(take, true) : () => void placeTakeOnSelectedBlock(take)} actionLabelForTake={(take) => actionTakes?.has(take.group_id) ? "核对同拍" : take.effective_mapping.script_segment_ids.includes(selectedBlock.segment_id) ? "预览" : "归集到此段"} /> : <div className="script-alignment-empty">当前段暂无已归集或候选 Take。</div>}
+                    </div>
                   ) : <div className="script-alignment-empty">先在剧本正文选择一个可归集剧本段。</div>}
                 </section>
-              ) : (
-                <section className="script-take-detail">
-                  <div className="script-detail-back">
-                    <button type="button" className="secondary" onClick={() => { setDrawerView(detailReturnView); setSelectedGroupId(null); setSelectedClipId(null); }}>返回{detailReturnView === "segment" ? "当前段" : "待归集"}</button>
-                    <strong>Take 详情</strong>
-                  </div>
-                  {selectedTake ? (
-                    <>
-                      {(() => {
-                        const record = slateRecordForTake(slateBoard, selectedTake);
-                        return record ? <ScriptSlateLinkage record={record} groupId={selectedTake.group_id} clipId={selectedClipId} scriptSegmentId={selectedScriptSegmentId} onOpenSlate={onOpenSlate} /> : null;
-                      })()}
-                      <div className="script-detail-actions">
-                        {(() => {
-                          const record = slateRecordForTake(slateBoard, selectedTake);
-                          return record && onOpenSlate ? <button type="button" className="secondary" onClick={() => onOpenSlate(selectedTake.group_id, selectedClipId, selectedScriptSegmentId)}>在场记中打开</button> : null;
-                        })()}
-                        {onOpenReview ? <button type="button" className="secondary" onClick={() => onOpenReview(selectedTake.group_id, selectedClipId, selectedScriptSegmentId)}>去审阅看片</button> : null}
-                        {selectedBlock && !selectedTakeMappedHere ? <button type="button" disabled={writeState === "saving"} onClick={() => void placeTakeOnSelectedBlock(selectedTake)}>{actionTakes?.has(selectedTake.group_id) ? "仅关联当前动作" : "挂到当前段"}</button> : null}
-                      </div>
-                      {actionDialoguePlacement(selectedTake, selectedClipId)}
-                      <TakeInspector connection={connection} projectId={project.project_id} take={selectedTake} selectedClipId={selectedClipId} playbackFocus={playbackFocus} onSelectClip={setSelectedClipId} onClearPlacement={() => void clearPlacement()} writeSaving={writeState === "saving"} hideHeader />
-                    </>
-                  ) : <div className="script-alignment-empty">当前没有可查看的 Take。</div>}
-                </section>
               )}
+              </div>
+
+              {checkedGroupIds.size > 0 && (drawerView === "pool" || drawerView === "excluded") ? (
+                <div className="script-batch-selection-bar" role="region" aria-label="批量操作">
+                  <span>已选 <strong>{checkedGroupIds.size}</strong> 条</span>
+                  <button type="button" className="secondary" onClick={() => setCheckedGroupIds(new Set())}>取消</button>
+                  {drawerView === "excluded" ? (
+                    <button
+                      type="button"
+                      disabled={writeState === "saving"}
+                      onClick={() => {
+                        const targets = poolTakes.filter((item) => checkedGroupIds.has(item.group_id));
+                        void applyExclusions(targets, false, true);
+                      }}
+                    >
+                      批量恢复 ({checkedGroupIds.size})
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        disabled={!selectedBlock || !isPlaceableScriptBlock(selectedBlock) || writeState === "saving"}
+                        onClick={() => {
+                          const targets = poolTakes.filter((item) => checkedGroupIds.has(item.group_id));
+                          void placeTakesBatch(targets);
+                        }}
+                      >
+                        批量挂段
+                      </button>
+                      <button
+                        type="button"
+                        className="secondary is-danger-subtle"
+                        disabled={writeState === "saving"}
+                        onClick={() => {
+                          const targets = poolTakes.filter((item) => checkedGroupIds.has(item.group_id));
+                          void applyExclusions(targets, true, true);
+                        }}
+                      >
+                        批量排除 ({checkedGroupIds.size})
+                      </button>
+                    </>
+                  )}
+                </div>
+              ) : null}
+
+              {toast ? (
+                <div
+                  className={`script-floating-toast is-${toast.tone}${checkedGroupIds.size > 0 ? " above-batch-bar" : ""}`}
+                  role={toast.tone === "error" ? "alert" : "status"}
+                >
+                  <span>{toast.message}</span>
+                  {toast.undoLabel && toast.onUndo ? (
+                    <button type="button" className="secondary script-toast-undo" onClick={() => { toast.onUndo?.(); }}>
+                      {toast.undoLabel}
+                    </button>
+                  ) : null}
+                  <button type="button" className="secondary script-toast-close" onClick={() => setToast(null)} aria-label="关闭提示">×</button>
+                </div>
+              ) : null}
             </>
           )}
         </aside>

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import os
 import platform
 from dataclasses import dataclass, replace
@@ -13,11 +14,13 @@ from .device_runtime_settings import application_support_root
 from .models import Clip, Transcript, TranscriptSegment
 from .resource_scheduler import ResourceCancelled
 from .script_parser import parse_script
+from .sherpa_asr import sherpa_asr_available, transcribe_sherpa_sensevoice
 from .speech_worker import cached_small_model, transcribe_local
 from .transcript import TranscriptStore, transcript_fingerprint
 
 
 _CLOUD_BACKENDS = {"gemini", "openai", "cloud"}
+_SHERPA_BACKENDS = {"sherpa", "sherpa-onnx", "sensevoice", "sherpa-sensevoice"}
 
 _MLX_MODEL_ALIASES = {
     "tiny": "mlx-community/whisper-tiny-mlx",
@@ -163,6 +166,9 @@ class ASRRuntime:
                 _cloud_config=cloud,
                 _local_model=config.asr_model,
             )
+        if requested in _SHERPA_BACKENDS:
+            model_name = config.asr_model if config.asr_model not in {"", "small"} else "sense-voice-zh"
+            return cls("sherpa-onnx", model_name, config.asr_language, config.asr_device)
         if requested in {"auto", "mlx", "mlx-whisper"} and _is_apple_silicon():
             return cls(
                 "mlx-whisper",
@@ -173,7 +179,9 @@ class ASRRuntime:
             )
         if requested in {"mlx", "mlx-whisper"}:
             return cls("mlx-whisper", _MLX_MODEL_ALIASES.get(config.asr_model, config.asr_model), config.asr_language, config.asr_device)
-        return cls("faster-whisper", config.asr_model, config.asr_language, config.asr_device)
+        if requested == "auto" and importlib.util.find_spec("faster_whisper") is None and sherpa_asr_available().get("ready"):
+            return cls("sherpa-onnx", "sense-voice-zh", config.asr_language, config.asr_device)
+        return cls("faster-whisper", config.asr_model, config.asr_language, config.asr_device, fallback_allowed=requested == "auto")
 
     @property
     def enabled(self) -> bool:
@@ -230,8 +238,20 @@ class ASRRuntime:
                 if self.model == "large-v3-turbo":
                     self.model = "large-v3-turbo"
                 self.degraded_from = ("mlx-whisper", original_model)
-        transcript = self._transcribe_faster(clip, store, initial_prompt)
-        return self._with_degrade_marker(transcript)
+        if self.backend == "sherpa-onnx":
+            transcript = self._transcribe_sherpa(clip, store)
+            return self._with_degrade_marker(transcript)
+        try:
+            transcript = self._transcribe_faster(clip, store, initial_prompt)
+            return self._with_degrade_marker(transcript)
+        except ImportError:
+            if not self.fallback_allowed or not sherpa_asr_available().get("ready"):
+                raise
+            self.degraded_from = (self.backend, self.model)
+            self.backend = "sherpa-onnx"
+            self.model = "sense-voice-zh"
+            transcript = self._transcribe_sherpa(clip, store)
+            return self._with_degrade_marker(transcript)
 
     def _switch_to_local_after_cloud_failure(self) -> None:
         """Switch this runtime to a local backend and leave a discoverable mark."""
@@ -251,7 +271,7 @@ class ASRRuntime:
             return self.backend_id
         if degraded[0] == "cloud":
             return f"{self.backend_id}（云端 {degraded[1]} 失败已降级本地）"
-        return f"{self.backend_id}（已从 mlx 降级；原模型 {degraded[1]}）"
+        return f"{self.backend_id}（已从 {degraded[0]} 降级；原模型 {degraded[1]}）"
 
     def _with_degrade_marker(self, transcript: Transcript) -> Transcript:
         marked = self._marked_backend()
@@ -307,6 +327,15 @@ class ASRRuntime:
             segments.append(row)
         return self._write_result(clip, store, texts, segments)
 
+    def _transcribe_sherpa(self, clip: Clip, store: TranscriptStore) -> Transcript:
+        segments = transcribe_sherpa_sensevoice(
+            clip.media_path,
+            language=self.language or "zh",
+            cancelled=self.cancelled,
+        )
+        texts = [str(item.get("text", "") or "") for item in segments if str(item.get("text", "") or "").strip()]
+        return self._write_result(clip, store, texts, segments)
+
     def _transcribe_faster(self, clip: Clip, store: TranscriptStore, initial_prompt: str) -> Transcript:
         if self._faster_model is None:
             from faster_whisper import WhisperModel  # type: ignore
@@ -333,6 +362,15 @@ class ASRRuntime:
             if words:
                 row["words"] = words
             segments.append(row)
+        return self._write_result(clip, store, texts, segments)
+
+    def _transcribe_sherpa(self, clip: Clip, store: TranscriptStore) -> Transcript:
+        segments = transcribe_sherpa_sensevoice(
+            clip.media_path,
+            language=self.language or "zh",
+            cancelled=self.cancelled,
+        )
+        texts = [str(item.get("text", "") or "") for item in segments if str(item.get("text", "") or "").strip()]
         return self._write_result(clip, store, texts, segments)
 
     def _write_result(

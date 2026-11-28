@@ -2,58 +2,42 @@
   position: fixed;
   z-index: 120;
   display: grid;
-  width: 190px;
+  width: 212px;
   overflow: hidden;
-  border: 1px solid #313a43;
-  border-radius: 9px;
-  padding: 5px;
-  color: #d7dee4;
-  background: rgba(16, 21, 26, .98);
-  box-shadow: 0 18px 54px rgba(0, 0, 0, .42);
+  border: 1px solid var(--mo-border-default);
+  border-radius: var(--mo-radius-overlay, 10px);
+  padding: 6px;
+  color: var(--mo-text-primary);
+  background: var(--mo-surface-elevated);
+  box-shadow: var(--mo-shadow-float);
   backdrop-filter: blur(14px);
 }
-.project-context-heading { display: grid; gap: 2px; border-bottom: 1px solid #273039; margin-bottom: 4px; padding: 7px 8px 8px; }
-.project-context-heading strong { overflow: hidden; color: #e2e8ed; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
-.project-context-heading small { overflow: hidden; color: #677581; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
-.project-context-group-label { padding: 5px 8px 3px; color: #6f7c87; font-size: 10px; font-weight: 650; letter-spacing: .04em; }
-.project-context-menu > button { width: 100%; border: 0; border-radius: 6px; padding: 7px 8px; color: #aeb8c1; background: transparent; font-size: 10px; font-weight: 550; text-align: left; }
-.project-context-menu > button:hover:not(:disabled), .project-context-menu > button:focus-visible { color: #eef2f5; background: #202830; outline: none; }
-.project-context-menu > button:disabled { color: #596671; background: transparent; }
-.project-context-advanced { margin-top: 4px; border-top: 1px solid #273039; padding-top: 4px; }
-.project-context-advanced > summary { cursor: pointer; list-style: none; padding: 7px 8px; color: #7b8994; font-size: 10px; font-weight: 600; }
+.project-context-heading { display: grid; gap: 2px; border-bottom: 1px solid var(--mo-border-subtle); margin-bottom: 4px; padding: 7px 8px 8px; }
+.project-context-heading strong { overflow: hidden; color: var(--mo-text-primary); font-size: 12.5px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
+.project-context-heading small { overflow: hidden; color: var(--mo-text-muted); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.project-context-group-label { padding: 5px 8px 3px; color: var(--mo-text-muted); font-size: 11px; font-weight: 600; letter-spacing: .03em; }
+.project-context-menu > button { width: 100%; min-height: 30px; border: 0; border-radius: 6px; padding: 6px 8px; color: var(--mo-text-secondary); background: transparent; font-size: 12px; font-weight: 550; text-align: left; }
+.project-context-menu > button:hover:not(:disabled), .project-context-menu > button:focus-visible { color: var(--mo-text-primary); background: var(--mo-surface-hover); outline: none; }
+.project-context-menu > button:disabled { color: var(--mo-text-disabled); background: transparent; }
+.project-context-advanced { margin-top: 4px; border-top: 1px solid var(--mo-border-subtle); padding-top: 4px; }
+.project-context-advanced > summary { cursor: pointer; list-style: none; padding: 6px 8px; color: var(--mo-text-muted); font-size: 11.5px; font-weight: 600; }
 .project-context-advanced > summary::-webkit-details-marker { display: none; }
-.project-context-advanced > summary::after { content: "＋"; float: right; color: #5e6b76; }
+.project-context-advanced > summary::after { content: "＋"; float: right; color: var(--mo-text-muted); }
 .project-context-advanced[open] > summary::after { content: "−"; }
-.project-context-advanced-list { display: grid; gap: 1px; }
-.project-context-advanced-list > button { width: 100%; border: 0; border-radius: 6px; padding: 7px 8px; color: #8f9ba5; background: transparent; font-size: 10px; font-weight: 550; text-align: left; }
-.project-context-advanced-list > button:hover:not(:disabled), .project-context-advanced-list > button:focus-visible { color: #eef2f5; background: #202830; outline: none; }
-.project-context-advanced-list > button:disabled { color: #596671; background: transparent; }
-.project-context-menu > button.project-context-danger { margin-top: 4px; border-top: 1px solid #2b3239; border-radius: 0 0 6px 6px; padding-top: 9px; color: #ce8585; }
-.project-context-menu > button.project-context-danger:hover:not(:disabled), .project-context-menu > button.project-context-danger:focus-visible { color: #f0aaaa; background: rgba(137,55,55,.16); }
-.project-context-advanced-list > button.project-context-danger { margin-top: 4px; border-top: 1px solid #2b3239; border-radius: 0 0 6px 6px; padding-top: 9px; color: #ce8585; }
+.project-context-advanced-list { display: grid; gap: 2px; }
+.project-context-advanced-list > button { width: 100%; min-height: 30px; border: 0; border-radius: 6px; padding: 6px 8px; color: var(--mo-text-secondary); background: transparent; font-size: 12px; font-weight: 550; text-align: left; }
+.project-context-advanced-list > button:hover:not(:disabled), .project-context-advanced-list > button:focus-visible { color: var(--mo-text-primary); background: var(--mo-surface-hover); outline: none; }
+.project-context-advanced-list > button:disabled { color: var(--mo-text-disabled); background: transparent; }
+.project-context-menu > button.project-context-danger,
+.project-context-advanced-list > button.project-context-danger { margin-top: 4px; border-top: 1px solid var(--mo-border-subtle); border-radius: 0 0 6px 6px; padding-top: 8px; color: var(--mo-danger); }
+.project-context-menu > button.project-context-danger:hover:not(:disabled),
+.project-context-menu > button.project-context-danger:focus-visible,
+.project-context-advanced-list > button.project-context-danger:hover:not(:disabled),
+.project-context-advanced-list > button.project-context-danger:focus-visible { color: var(--mo-danger); background: color-mix(in srgb, var(--mo-danger) 12%, transparent); }
 
-.project-activity-spinner { display: inline-block; width: 13px; height: 13px; flex: 0 0 auto; border: 1.5px solid rgba(113,164,224,.28); border-top-color: #75aeea; border-radius: 50%; animation: project-activity-spin .8s linear infinite; }
+.project-activity-spinner { display: inline-block; width: 13px; height: 13px; flex: 0 0 auto; border: 1.5px solid color-mix(in srgb, var(--mo-accent) 26%, transparent); border-top-color: var(--mo-accent); border-radius: 50%; animation: project-activity-spin .8s linear infinite; }
 @keyframes project-activity-spin { to { transform: rotate(360deg); } }
 
 @media (prefers-reduced-motion: reduce) {
   .project-activity-spinner { animation-duration: 1.8s; }
-}
-
-@media (prefers-color-scheme: light) {
-  .project-context-menu { border-color: #cbd5dd; color: #27313a; background: rgba(255, 255, 255, .98); box-shadow: 0 18px 54px rgba(38, 49, 60, .16); }
-  .project-context-heading { border-color: #e1e6eb; }
-  .project-context-heading strong { color: #27313a; }
-  .project-context-heading small { color: #74808b; }
-  .project-context-group-label { color: #687580; }
-  .project-context-menu > button { color: #53616d; }
-  .project-context-menu > button:hover:not(:disabled), .project-context-menu > button:focus-visible { color: #1f2a33; background: #eef2f5; }
-  .project-context-menu > button:disabled { color: #a4adb5; }
-  .project-context-advanced { border-color: #e1e6eb; }
-  .project-context-advanced > summary { color: #687580; }
-  .project-context-advanced-list > button { color: #65727e; }
-  .project-context-advanced-list > button:hover:not(:disabled), .project-context-advanced-list > button:focus-visible { color: #1f2a33; background: #eef2f5; }
-  .project-context-menu > button.project-context-danger { border-color: #e5d7d7; color: #ae4f4f; }
-  .project-context-menu > button.project-context-danger:hover:not(:disabled), .project-context-menu > button.project-context-danger:focus-visible { color: #8f3030; background: #fff0f0; }
-  .project-activity-spinner { border-color: rgba(52,113,174,.20); border-top-color: #3979ba; }
-  .project-context-advanced-list > button.project-context-danger { border-color: #e5d7d7; color: #ae4f4f; }
 }

@@ -13,7 +13,7 @@ from ..device_tasks import get_device_task_manager
 from ..media_identity import DeviceMediaStore, device_state_dir
 from ..multicam_sync_engine import _run
 from ..resource_scheduler import GLOBAL_RESOURCE_SCHEDULER, ResourceCancelled
-from ..sync_timeline_runtime import _latest_sync_task, _safe_task
+from ..sync_timeline_runtime import _latest_sync_task, _load_manual_offsets, _read_json, _safe_task
 from ..workspace import WorkspaceConfig, WorkspaceRegistry
 from .resolve_plan import build_resolve_plan
 
@@ -60,6 +60,11 @@ def submit_resolve_delivery(workspace: WorkspaceConfig, project_id: str, tasks: 
     if not sync or sync.get("status") != "completed":
         raise ValueError("请先完成该项目的多机位同步")
     sync_task_id = str(sync["task_id"])
+    offsets = _load_manual_offsets(workspace_project_config := WorkspaceRegistry(workspace).project_config(project_id), sync_task_id)
+    offset_revision = int(offsets.get("revision", 0) or 0)
+    report = _read_json(workspace_project_config.output_dir / "sync" / "sync_report.json")
+    alignment = report.get("recording_alignment") if isinstance(report.get("recording_alignment"), dict) else {}
+    rec_rev = int(alignment.get("revision", 0) or 0) if alignment.get("status") == "confirmed" and alignment.get("sync_task_id") == sync_task_id else 0
     scope = _scope(workspace.workspace_id, project_id)
     request_id = uuid4().hex
     path = _request_path(request_id)
@@ -67,9 +72,10 @@ def submit_resolve_delivery(workspace: WorkspaceConfig, project_id: str, tasks: 
     path.write_text(json.dumps({
         "workspace": str(workspace.config_path), "workspace_id": workspace.workspace_id,
         "project_id": project_id, "sync_task_id": sync_task_id, "scope": scope,
+        "offset_revision": offset_revision, "recording_alignment_revision": rec_rev,
     }, ensure_ascii=False), encoding="utf-8")
     manager = get_device_task_manager()
-    key = f"resolve:{DELIVERY_KIND}:{scope}:{sync_task_id}"
+    key = f"resolve:{DELIVERY_KIND}:{scope}:{sync_task_id}:r{offset_revision}:a{rec_rev}"
     for previous in manager.list():
         prior_key = str(previous.get("idempotency_key", ""))
         if (prior_key == key or prior_key.startswith(f"{key}:")) and previous.get("status") == "completed":
@@ -83,10 +89,17 @@ def submit_resolve_delivery(workspace: WorkspaceConfig, project_id: str, tasks: 
     return task
 
 
-def resolve_artifact(project: Any, sync: dict[str, Any] | None, ready: bool) -> dict[str, Any]:
+def resolve_artifact(
+    project: Any,
+    sync: dict[str, Any] | None,
+    ready: bool,
+    *,
+    offset_revision: int = 0,
+    recording_alignment_revision: int = 0,
+) -> dict[str, Any]:
     result: dict[str, Any] = {
         "target": "davinci", "label": "DaVinci Resolve", "format": "DRP · 原片同步母版（待手动转多机位）",
-        "filename": FILENAME, "available": False, "local_path": "",
+        "filename": FILENAME, "available": False, "stale": False, "stale_reason": "", "local_path": "",
         "unavailable_reason": "not_generated" if ready else "sync_not_ready",
     }
     workspace_id = str(getattr(project, "workspace_id", "") or "")
@@ -112,7 +125,20 @@ def resolve_artifact(project: Any, sync: dict[str, Any] | None, ready: bool) -> 
             except (KeyError, ValueError):
                 continue
             if path.is_file() and path.resolve() == path:
-                result.update(available=True, local_path=str(path), unavailable_reason="")
+                req_offset = int(request.get("offset_revision", 0) or 0)
+                req_rec = int(request.get("recording_alignment_revision", 0) or 0)
+                stale_reasons: list[str] = []
+                if req_offset != offset_revision:
+                    stale_reasons.append(f"manual_offset_r{offset_revision}")
+                if req_rec != recording_alignment_revision:
+                    stale_reasons.append(f"recording_alignment_r{recording_alignment_revision}")
+                result.update(
+                    available=True,
+                    stale=bool(stale_reasons),
+                    stale_reason="、".join(stale_reasons),
+                    local_path=str(path),
+                    unavailable_reason="",
+                )
                 result["details"] = task.get("result", {})
                 break
     if latest:

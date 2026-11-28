@@ -80,6 +80,7 @@ function loadDismissedTaskIds(): Set<string> {
 function saveDismissedTaskIds(values: Set<string>): void {
   try {
     globalThis.localStorage?.setItem(DISMISSED_TASK_IDS_KEY, JSON.stringify([...values]));
+    globalThis.dispatchEvent?.(new Event("mirrororder:status-tasks-changed"));
   } catch {
     // Dismissing a status row is a local convenience; storage failures must not break task controls.
   }
@@ -131,6 +132,7 @@ function taskLabel(task: ProjectTaskRecord): string {
     media_inventory_scan: "素材扫描",
     waveform_build: "波形生成",
     multicam_sync: "多机位同步",
+    align_recordings: "独立录音对齐",
     incremental_analyze: "增量素材分析",
     auto_resolve: "剧本归集整理",
     transcribe: "转写",
@@ -263,6 +265,7 @@ export function taskTarget(task: ProjectTaskRecord): { label: string; page?: Pro
   if (task.type === "media_inventory_scan") return { label: "本机素材", page: "media-binding" };
   if (["identity_index", "face", "speaker"].includes(task.type)) return { label: "人物", page: "identity" };
   if (["multicam_sync", "multicam"].includes(task.type)) return { label: "打开同步任务", page: "sync-task" };
+  if (task.type === "align_recordings") return { label: "查看同步核对", page: "sync-inspect" };
   if (["auto_resolve", "semantic_index", "incremental_analyze", "transcribe", "transcription", "evidence_extract", "perception", "analysis", "audit"].includes(task.type)) {
     return { label: "素材 / 剧本", page: "takes" };
   }

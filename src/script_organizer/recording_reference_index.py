@@ -18,8 +18,8 @@ _CACHE_RATE = 16_000
 _HOP = _CACHE_RATE // 4
 _SIZE = _CACHE_RATE // 2
 _BANDS = np.unique(np.geomspace(15, 1800, 33).astype(int))
-_MAX_FINGERPRINTS = 500_000
-_MAX_FILES = 5_000
+_MAX_FINGERPRINTS = 3_000_000
+_MAX_FILES = 12_000
 _MAX_CANDIDATES = 64
 _VERSION = "bands-v1"
 
@@ -113,6 +113,7 @@ def build_recording_reference_candidates(
     cache_root: Path,
     sample_rate: int = 8000,
     check_cancelled: Callable[[], None] = lambda: None,
+    memory_cache: dict[str, np.ndarray] | None = None,
 ) -> ReferenceCandidates:
     """Search every supplied camera cache or report incomplete.
 
@@ -121,7 +122,7 @@ def build_recording_reference_candidates(
     Candidate completeness describes the input scan, not waveform uniqueness.
     """
     check_cancelled()
-    deadline = monotonic() + 60
+    deadline = monotonic() + 300
     stats = {"files": 0, "cache_hits": 0, "fingerprints": 0, "candidates": 0}
 
     def incomplete(reason: str) -> ReferenceCandidates:
@@ -168,9 +169,15 @@ def build_recording_reference_candidates(
                 return incomplete("budget_incomplete")
             stats["files"] += 1
             stats["fingerprints"] += count
-            features, reused = _cached_features(path, stat, Path(cache_root), deadline, check_cancelled)
-            stats["cache_hits"] += int(reused)
             key = _identity(path, stat)
+            cached = memory_cache.get(key) if memory_cache is not None else None
+            if cached is not None:
+                features, reused = cached, True
+            else:
+                features, reused = _cached_features(path, stat, Path(cache_root), deadline, check_cancelled)
+                if memory_cache is not None:
+                    memory_cache[key] = features
+            stats["cache_hits"] += int(reused)
             identities[path] = key
             for per_camera, (picks, query, window_samples) in zip(per_query, queries):
                 check_cancelled()

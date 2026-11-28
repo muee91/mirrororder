@@ -408,6 +408,7 @@ export function MediaLibraryWorkbench({ baseUrl, projectId, onOpenMediaBinding, 
   const [takeLabelByClip, setTakeLabelByClip] = useState<Record<string, string>>({});
   const [playbackProjectionLoaded, setPlaybackProjectionLoaded] = useState(false);
   const [selectedId, setSelectedId] = useState("");
+  const [playerVideoAspect, setPlayerVideoAspect] = useState<number | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => storedMediaSelection(projectId));
   const [bulkCamera, setBulkCamera] = useState("");
   const [bulkResult, setBulkResult] = useState<BulkResult | null>(() => storedBulkResult(projectId));
@@ -752,6 +753,7 @@ export function MediaLibraryWorkbench({ baseUrl, projectId, onOpenMediaBinding, 
 
   const select = useCallback((item: MediaInventoryItem): void => {
     setSelectedId(item.media_id);
+    setPlayerVideoAspect(null);
     setDraft(defaultDraft(item, roles));
     setPlaybackFailedMediaId("");
     setPlaybackRetry(0);
@@ -984,7 +986,20 @@ export function MediaLibraryWorkbench({ baseUrl, projectId, onOpenMediaBinding, 
                     ? <span className="media-audio-sync-badge">同期音</span>
                     : <MediaHealthIndicator state={mediaHealthState({ indexed: selectedItem.indexed, state: selectedItem.state, playable: Boolean(selectedPlayback), playbackFailed: selectedPlaybackFailed })} />}
                 </header>
-                <div className="media-library-player">
+                <div
+                  className="media-library-player"
+                  data-orientation={
+                    (playerVideoAspect ?? (selectedItem.width && selectedItem.height ? selectedItem.width / selectedItem.height : null)) !== null
+                    && (playerVideoAspect ?? (selectedItem.width! / selectedItem.height!)) < 0.92
+                      ? "portrait"
+                      : undefined
+                  }
+                  style={
+                    (playerVideoAspect ?? (selectedItem.width && selectedItem.height ? selectedItem.width / selectedItem.height : null))
+                      ? { ["--media-player-aspect" as string]: String(playerVideoAspect ?? (selectedItem.width! / selectedItem.height!)) }
+                      : undefined
+                  }
+                >
                   {selectedPlayback && !selectedPlaybackFailed ? (
                     <video
                       key={`${selectedPlayback.clipId}-${playbackRetry}`}
@@ -994,9 +1009,13 @@ export function MediaLibraryWorkbench({ baseUrl, projectId, onOpenMediaBinding, 
                       playsInline
                       onError={() => { setPlaybackFailedMediaId(selectedItem.media_id); void classifyPlaybackFailure(selectedPlayback.url).then(setPlaybackFailureDetail); }}
                       onLoadedMetadata={(event) => {
+                        const video = event.currentTarget;
+                        if (video.videoWidth > 0 && video.videoHeight > 0) {
+                          setPlayerVideoAspect(video.videoWidth / video.videoHeight);
+                        }
                         const start = selectedPlayback.sourceStart;
                         if (start > 0) {
-                          try { event.currentTarget.currentTime = start; } catch { /* media metadata may still be settling */ }
+                          try { video.currentTime = start; } catch { /* media metadata may still be settling */ }
                         }
                       }}
                     />

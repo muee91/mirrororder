@@ -121,7 +121,7 @@ const PRODUCTION_PAGE_TITLES: Partial<Record<ProductionPage, string>> = {
   script: "剧本",
   "media-library": "素材",
   "media-binding": "本机素材",
-  identity: "人物",
+  identity: "演员图库",
   watch: "审阅",
   timeline: "时间线",
 };
@@ -218,7 +218,7 @@ export function App() {
   }, [baseUrl]);
   const platform = useMemo(() => new PlatformClient(), []);
   const teamGateway = useMemo(() => new TeamGatewayClient(), []);
-  const { activities: projectActivities, refreshActivities } = useProjectActivities(
+  const { activities: projectActivities, statusSummary, refreshActivities } = useProjectActivities(
     snapshot?.baseUrl ?? defaultHostBaseUrl,
     snapshot?.projects ?? EMPTY_PROJECTS,
   );
@@ -794,6 +794,10 @@ export function App() {
 
   const displayLibraryPath = (path: string) => path.replace(/[\\/]workspace\.toml$/i, "") || path;
   const displayLibraryName = (path: string) => displayLibraryPath(path).split(/[\\/]/).filter(Boolean).pop() || path;
+  const isTemporaryWorkspacePath = (path: string) => /^\/(?:private\/)?tmp(?:\/|$)/i.test(path.trim());
+  const visibleRecentWorkspaces = recentWorkspaces
+    .filter((item) => item !== activeWorkspacePath && !isTemporaryWorkspacePath(item))
+    .slice(0, 3);
 
   const workspaceMenuBody = (
     <>
@@ -803,14 +807,13 @@ export function App() {
       </div>
       <div className="app-workspace-menu-actions">
         <button type="button" className="secondary" onClick={() => void refreshWorkspace(selectedProject?.project_id).catch((error) => setMessage(errorMessage(error)))}>刷新项目库</button>
-        <button type="button" onClick={() => void chooseWorkspace(true)} disabled={!isTauri()}>切换项目库…</button>
-        <button type="button" className="secondary" disabled={!isTauri()} onClick={() => void openDefaultProjectLibrary()}>切回本机项目库</button>
-        <button type="button" onClick={() => void revealWorkspace()} disabled={!isTauri() || !activeWorkspacePath.trim()}>在 {revealLabel} 中显示</button>
+        <button type="button" className="secondary" onClick={() => void chooseWorkspace(true)} disabled={!isTauri()}>切换项目库…</button>
+        <button type="button" className="secondary" onClick={() => void revealWorkspace()} disabled={!isTauri() || !activeWorkspacePath.trim()}>{revealLabel}</button>
       </div>
-      {recentWorkspaces.filter((item) => item !== activeWorkspacePath).length > 0 ? (
+      {visibleRecentWorkspaces.length > 0 ? (
         <div className="app-workspace-recent">
           <span className="app-workspace-recent-label">最近项目库</span>
-          {recentWorkspaces.filter((item) => item !== activeWorkspacePath).slice(0, 4).map((item) => (
+          {visibleRecentWorkspaces.map((item) => (
             <button
               key={item}
               type="button"
@@ -826,6 +829,7 @@ export function App() {
       ) : null}
       <details className="workspace-advanced app-workspace-advanced">
         <summary>高级连接</summary>
+        <button type="button" className="secondary" disabled={!isTauri()} onClick={() => void openDefaultProjectLibrary()}>切回本机项目库</button>
         <label><span>项目库路径</span><input value={workspacePath} onChange={(event) => setWorkspacePath(event.target.value)} spellCheck={false} /></label>
         <button type="button" className="secondary" onClick={() => void openWorkspacePath(workspacePath)} disabled={!workspacePath.trim()}>打开此路径</button>
         <label><span>本机服务地址</span><input value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} spellCheck={false} /></label>
@@ -889,6 +893,8 @@ export function App() {
             workspace={snapshot.workspace}
             workspacePath={activeWorkspacePath}
             activities={projectActivities}
+            statusRunningCount={statusSummary?.runningCount}
+            statusAttentionCount={statusSummary?.attentionCount}
             selectedProjectId={selectedProject?.project_id ?? null}
             primaryActive={primaryActive}
             activeProjectPage={surface === "team" ? "watch" : activeProjectPage}

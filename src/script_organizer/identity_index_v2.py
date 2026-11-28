@@ -24,6 +24,22 @@ from .identity_runtime import (
     IdentityRuntime,
 )
 from .device_runtime_settings import load_project_intelligence_settings
+from .face_quality import (
+    INDEX_BLUR_DROP_THRESHOLD,
+    compute_centered_portrait_crop,
+    detect_occluded_faces,
+    face_frontal_score,
+    face_image_metrics,
+    face_observation_rank,
+)
+from .face_video_engine import (
+    SCRFDDetector,
+    align_face_112,
+    build_camera_face_tracks,
+    extract_local_burst_frames,
+    extract_upper_body_descriptor,
+    extract_video_track_frames,
+)
 from .local_intelligence_profiles import identity_profile
 from .perception_index import _default_extract_frames
 
@@ -63,11 +79,17 @@ class FaceEmbeddingProvider(_LegacyFaceProvider):
             "face_track_threshold",
             _threshold("MIRRORORDER_FACE_TRACK_THRESHOLD", 0.50, 0.30, 0.90),
         ))
-        self.detection_threshold = float(profile.get("face_detection_threshold", 0.80))
+        raw_det_threshold = float(profile.get("face_detection_threshold", 0.80))
+        if isinstance(self.detector, SCRFDDetector):
+            # SCRFD-10G confidence scores sit lower than YuNet (0.55..0.88 on real faces).
+            self.detection_threshold = max(0.48, min(0.65, raw_det_threshold - 0.24))
+        else:
+            self.detection_threshold = raw_det_threshold
+        self.min_face_sharpness = float(profile.get("face_min_sharpness", INDEX_BLUR_DROP_THRESHOLD))
         if hasattr(self.detector, "setScoreThreshold"):
             self.detector.setScoreThreshold(self.detection_threshold)
 
-    def _detections(self, frame: dict[str, Any]) -> list[dict[str, Any]]:
+    def _detect_frame(self, frame: dict[str, Any]) -> list[dict[str, Any]]:
         path = Path(str(frame.get("path", "")))
         image = self.cv.imread(str(path))
         if image is None or image.size == 0:
@@ -80,25 +102,80 @@ class FaceEmbeddingProvider(_LegacyFaceProvider):
         result = []
         for face_index, face in enumerate(faces):
             confidence = float(face[-1])
-            if confidence < self.detection_threshold or min(float(face[2]), float(face[3])) < 36:
+            if confidence < self.detection_threshold or min(float(face[2]), float(face[3])) < 42:
                 continue
+            bbox = [float(value) for value in face[:4]]
+            landmarks = [float(value) for value in face[4:14]]
+            metrics = face_image_metrics(image, bbox, landmarks=landmarks)
+            sharpness = metrics.get("sharpness")
+            if (
+                self.min_face_sharpness > 0
+                and isinstance(sharpness, (int, float))
+                and float(sharpness) < self.min_face_sharpness
+            ):
+                continue
+            _, _, _, _, edge_clipped = compute_centered_portrait_crop(width, height, bbox)
+            clothing_hist = extract_upper_body_descriptor(image, bbox)
+            result.append(
+                {
+                    "raw_face": face,
+                    "confidence": confidence,
+                    "bbox": bbox,
+                    "landmarks": landmarks,
+                    "frontal_score": face_frontal_score(landmarks, bbox),
+                    "edge_clipped": edge_clipped,
+                    "frame_width": width,
+                    "frame_height": height,
+                    **({"clothing_hist": clothing_hist} if clothing_hist else {}),
+                    **metrics,
+                    "face_index": face_index,
+                    "source_time": float(frame.get("source_time", 0) or 0),
+                    "frame": frame,
+                }
+            )
+        detect_occluded_faces(result)
+        return result
+
+    def _embed_detection(self, frame: dict[str, Any], det: dict[str, Any], *, image: Any = None) -> tuple[list[float], float]:
+        if image is None:
+            image = self.cv.imread(str(frame.get("path", "")))
+        if image is None or getattr(image, "size", 0) == 0:
+            return [], 0.0
+        embedder = getattr(self, "embedder", None)
+        if embedder is not None:
+            aligned = align_face_112(image, det.get("landmarks"))
+            if aligned is None:
+                return [], 0.0
             try:
-                aligned = self.recognizer.alignCrop(image, face)
-                raw = self.recognizer.feature(aligned).flatten().astype(self.np.float32)
+                return embedder.embed(aligned)
             except Exception:
+                return [], 0.0
+        recognizer = getattr(self, "recognizer", None)
+        if recognizer is not None:
+            try:
+                aligned = recognizer.alignCrop(image, det["raw_face"])
+                raw = recognizer.feature(aligned).flatten().astype(self.np.float32)
+                return _normalize(raw.tolist()), 18.0
+            except Exception:
+                return [], 0.0
+        return [], 0.0
+
+    def _detections(self, frame: dict[str, Any]) -> list[dict[str, Any]]:
+        path = Path(str(frame.get("path", "")))
+        image = self.cv.imread(str(path))
+        if image is None or image.size == 0:
+            return []
+        dets = self._detect_frame(frame)
+        result = []
+        for det in dets:
+            vector, qnorm = self._embed_detection(frame, det, image=image)
+            if not vector:
                 continue
-            vector = _normalize(raw.tolist())
-            if vector:
-                result.append(
-                    {
-                        "embedding": vector,
-                        "confidence": confidence,
-                        "bbox": [float(value) for value in face[:4]],
-                        "landmarks": [float(value) for value in face[4:14]],
-                        "face_index": face_index,
-                        "frame": frame,
-                    }
-                )
+            item = {k: v for k, v in det.items() if k != "raw_face"}
+            item["embedding"] = vector
+            if qnorm > 0:
+                item["quality_norm"] = qnorm
+            result.append(item)
         return result
 
     def _write_face_crop(self, frame: dict[str, Any], bbox: list[float], face_index: int) -> str:
@@ -112,12 +189,7 @@ class FaceEmbeddingProvider(_LegacyFaceProvider):
         if image is None or image.size == 0 or len(bbox) < 4:
             return ""
         height, width = image.shape[:2]
-        x, y, box_width, box_height = (float(value) for value in bbox[:4])
-        padding = max(box_width, box_height) * 0.28
-        left = max(0, int(x - padding))
-        top = max(0, int(y - padding))
-        right = min(width, int(x + box_width + padding))
-        bottom = min(height, int(y + box_height + padding))
+        left, top, right, bottom, _ = compute_centered_portrait_crop(width, height, bbox)
         if right - left < 24 or bottom - top < 24:
             return ""
         crop = image[top:bottom, left:right]
@@ -139,73 +211,33 @@ class FaceEmbeddingProvider(_LegacyFaceProvider):
             return ""
         return str(target)
 
-    def extract_with_metadata(self, frames: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        tracks: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        next_track: defaultdict[str, int] = defaultdict(int)
-        ordered = sorted(
-            frames,
-            key=lambda item: (
-                str(item.get("camera", "")),
-                float(item.get("source_time", 0) or 0),
-                str(item.get("path", "")),
-            ),
+    def _refine_track_burst(self, frame: dict[str, Any], det: dict[str, Any]) -> list[dict[str, Any]]:
+        media_path = str(frame.get("media_path", "") or "").strip()
+        if not media_path:
+            return []
+        frame_path = Path(str(frame.get("path", "") or ""))
+        burst_dir = frame_path.parent / "bursts" if frame_path.parent else None
+        if burst_dir is None:
+            return []
+        return extract_local_burst_frames(
+            media_path,
+            float(det.get("source_time", frame.get("source_time", 0)) or 0),
+            burst_dir,
+            camera=str(frame.get("camera", "") or ""),
+            clip_id=str(frame.get("clip_id", "") or ""),
+            face_crop_dir=str(frame.get("face_crop_dir", "") or ""),
         )
-        for frame in ordered:
-            camera = str(frame.get("camera", "") or "?")
-            used: set[str] = set()
-            for detection in self._detections(frame):
-                best_track = ""
-                best_score = -1.0
-                for track_id, observations in tracks.items():
-                    if not track_id.startswith(camera + ":") or track_id in used:
-                        continue
-                    score = _cosine(
-                        detection["embedding"],
-                        _centroid([item["embedding"] for item in observations]),
-                    )
-                    if score > best_score:
-                        best_track, best_score = track_id, score
-                if not best_track or best_score < self.track_threshold:
-                    next_track[camera] += 1
-                    best_track = f"{camera}:{next_track[camera]:03d}"
-                tracks[best_track].append(detection)
-                used.add(best_track)
 
-        result = []
-        for track_id, observations in tracks.items():
-            vector = _centroid([item["embedding"] for item in observations])
-            if not vector:
-                continue
-            best = max(observations, key=lambda item: float(item["confidence"]))
-            frame = best["frame"]
-            times = [float(item["frame"].get("source_time", 0) or 0) for item in observations]
-            face_crop_path = self._write_face_crop(
-                frame,
-                list(best["bbox"]),
-                int(best.get("face_index", 0) or 0),
-            )
-            result.append(
-                {
-                    "embedding": vector,
-                    "confidence": sum(float(item["confidence"]) for item in observations) / len(observations),
-                    "start": min(times) if times else 0.0,
-                    "end": max(times) if times else 0.0,
-                    "clip_id": str(frame.get("clip_id", "") or ""),
-                    "metadata": {
-                        "source": "multicam-face-track",
-                        "track_id": track_id,
-                        "camera": str(frame.get("camera", "") or ""),
-                        "frame_count": len(observations),
-                        "face_crop_path": face_crop_path,
-                        "source_frame_path": str(frame.get("path", "") or ""),
-                        "source_time": float(frame.get("source_time", 0) or 0),
-                        "bbox": best["bbox"],
-                        "landmarks": best["landmarks"],
-                        "model": FACE_RECOGNIZER.name,
-                    },
-                }
-            )
-        return result
+    def extract_with_metadata(self, frames: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return build_camera_face_tracks(
+            frames,
+            detect_fn=self._detect_frame,
+            embed_fn=self._embed_detection,
+            write_crop_fn=self._write_face_crop,
+            model_name=FACE_RECOGNIZER.name,
+            best_k=5,
+            refine_burst_fn=self._refine_track_burst,
+        )
 
 
 class SpeakerEmbeddingProvider(_LegacySpeakerProvider):
@@ -357,7 +389,7 @@ class IdentityIndexer(_LegacyIndexer):
         )
         self.face_threshold = float(self.identity_profile["face_cluster_threshold"])
         self.speaker_threshold = float(self.identity_profile["speaker_cluster_threshold"])
-        self.frame_extractor = frame_extractor or _default_extract_frames
+        self.frame_extractor = frame_extractor or extract_video_track_frames
         self.frames_per_camera = int(self.identity_profile["face_frames_per_camera"])
 
     def _members(self, group: dict[str, Any]) -> list[tuple[dict[str, Any], str]]:
@@ -389,30 +421,11 @@ class IdentityIndexer(_LegacyIndexer):
     def _face_frame_rows(self, group: dict[str, Any]) -> list[dict[str, Any]]:
         group_id = str(group.get("group_id", ""))
         rows = []
-        for item in self.database.frames(self.project_id, group_id):
-            path = Path(str(item.get("path", "")))
-            if path.is_file():
-                rows.append(
-                    {
-                        "path": str(path),
-                        "source_time": float(item.get("source_time", 0) or 0),
-                        "camera": str(item.get("camera", "") or "?"),
-                        "clip_id": str(item.get("clip_id", "") or ""),
-                        "face_crop_dir": str(
-                            self.identity_frame_root
-                            / group_id
-                            / str(item.get("camera", "") or "?")
-                            / "existing-faces"
-                        ),
-                    }
-                )
-        existing = defaultdict(int)
-        for row in rows:
-            existing[row["camera"]] += 1
-        for member, media_path in self._members(group):
+        members = self._members(group)
+
+        def _extract_member(item: tuple[dict[str, Any], str]) -> list[dict[str, Any]]:
+            member, media_path = item
             camera = str(member.get("camera", "") or "?")
-            if existing[camera] >= self.frames_per_camera:
-                continue
             source_start = float(member.get("source_start", 0) or 0)
             source_end = (
                 float(member["source_end"])
@@ -421,25 +434,55 @@ class IdentityIndexer(_LegacyIndexer):
             )
             clip_id = str(member.get("clip_id", "") or "")
             digest = hashlib.sha1(
-                f"{group_id}|{clip_id}|face-v2|{self.frames_per_camera}".encode("utf-8")
+                f"{group_id}|{clip_id}|face-v6-dense|{self.frames_per_camera}".encode("utf-8")
             ).hexdigest()[:12]
-            for item in self.frame_extractor(
+            out: list[dict[str, Any]] = []
+            for f_item in self.frame_extractor(
                 media_path,
                 source_start,
                 source_end,
                 self.frames_per_camera,
                 self.identity_frame_root / group_id / camera / digest,
             ):
+                path = Path(str(f_item.get("path", "")))
+                if path.is_file():
+                    out.append(
+                        {
+                            "path": str(path),
+                            "source_time": float(f_item.get("source_time", source_start) or source_start),
+                            "camera": camera,
+                            "clip_id": clip_id,
+                            "media_path": media_path,
+                            "face_crop_dir": str(
+                                self.identity_frame_root / group_id / camera / digest / "faces"
+                            ),
+                        }
+                    )
+            return out
+
+        if len(members) > 1:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=min(4, len(members))) as pool:
+                for batch in pool.map(_extract_member, members):
+                    rows.extend(batch)
+        elif members:
+            rows.extend(_extract_member(members[0]))
+        if not rows:
+            for item in self.database.frames(self.project_id, group_id):
                 path = Path(str(item.get("path", "")))
                 if path.is_file():
                     rows.append(
                         {
                             "path": str(path),
-                            "source_time": float(item.get("source_time", source_start) or source_start),
-                            "camera": camera,
-                            "clip_id": clip_id,
+                            "source_time": float(item.get("source_time", 0) or 0),
+                            "camera": str(item.get("camera", "") or "?"),
+                            "clip_id": str(item.get("clip_id", "") or ""),
                             "face_crop_dir": str(
-                                self.identity_frame_root / group_id / camera / digest / "faces"
+                                self.identity_frame_root
+                                / group_id
+                                / str(item.get("camera", "") or "?")
+                                / "existing-faces"
                             ),
                         }
                     )
@@ -453,13 +496,14 @@ class IdentityIndexer(_LegacyIndexer):
         )
         selected: list[dict[str, Any]] = []
         per_camera: defaultdict[str, int] = defaultdict(int)
+        max_per_camera = max(48, self.frames_per_camera * 3)
         for row in rows:
             camera = str(row.get("camera", "") or "?")
-            if per_camera[camera] >= self.frames_per_camera:
+            if per_camera[camera] >= max_per_camera:
                 continue
             selected.append(row)
             per_camera[camera] += 1
-        return selected[:20]
+        return selected[: max(64, max_per_camera * 4)]
 
     def _existing_clusters(self, kind: str, exclude_group_id: str) -> dict[str, list[list[float]]]:
         clusters: dict[str, list[list[float]]] = defaultdict(list)
@@ -485,7 +529,80 @@ class IdentityIndexer(_LegacyIndexer):
                 clusters[identity_id].append(vector)
         return clusters
 
+    @staticmethod
+    def _observation_is_confident(observation: dict[str, Any]) -> bool:
+        meta = observation.get("metadata") if isinstance(observation.get("metadata"), dict) else {}
+        if isinstance(meta.get("track_confident"), bool):
+            return bool(meta["track_confident"])
+        if bool(meta.get("is_occluded")) or bool(meta.get("is_blurry")) or bool(meta.get("is_eyes_closed")):
+            return False
+        if bool(meta.get("edge_clipped")):
+            return False
+        return float(observation.get("confidence", 0) or 0) >= 0.85
+
+    def _prune_group_frame_cache(
+        self,
+        group_id: str,
+        observations: list[dict[str, Any]],
+    ) -> dict[str, int]:
+        """Remove temporary full-frame JPEGs once a Take is indexed, keeping only crops and uncertain anchors."""
+        group_dir = self.identity_frame_root / str(group_id)
+        if not group_dir.is_dir() or group_dir.is_symlink():
+            return {"pruned_files": 0, "pruned_bytes": 0}
+        try:
+            root_resolved = self.identity_frame_root.resolve()
+            group_resolved = group_dir.resolve()
+            if not group_resolved.is_relative_to(root_resolved):
+                return {"pruned_files": 0, "pruned_bytes": 0}
+        except OSError:
+            return {"pruned_files": 0, "pruned_bytes": 0}
+
+        keep_raw_frames: set[Path] = set()
+        for obs in observations:
+            if self._observation_is_confident(obs):
+                continue
+            meta = obs.get("metadata") if isinstance(obs.get("metadata"), dict) else {}
+            src = str(meta.get("source_frame_path", meta.get("frame_path", "")) or "").strip()
+            if src:
+                try:
+                    keep_raw_frames.add(Path(src).resolve())
+                except OSError:
+                    pass
+
+        pruned_files = 0
+        pruned_bytes = 0
+        for dirpath, _dirnames, filenames in os.walk(group_dir, topdown=False, followlinks=False):
+            current = Path(dirpath)
+            if current.name in {"faces", "existing-faces"}:
+                continue
+            for name in filenames:
+                if not name.lower().endswith((".jpg", ".jpeg", ".png")):
+                    continue
+                candidate = current / name
+                if candidate.is_symlink():
+                    continue
+                try:
+                    resolved = candidate.resolve()
+                    if not resolved.is_relative_to(root_resolved):
+                        continue
+                    if resolved in keep_raw_frames:
+                        continue
+                    size = candidate.stat().st_size
+                    candidate.unlink(missing_ok=True)
+                    pruned_files += 1
+                    pruned_bytes += size
+                except OSError:
+                    continue
+            if current != group_dir:
+                try:
+                    if not any(current.iterdir()):
+                        current.rmdir()
+                except OSError:
+                    pass
+        return {"pruned_files": pruned_files, "pruned_bytes": pruned_bytes}
+
     def _run_face(self, group: dict[str, Any]) -> int:
+        group_id = str(group.get("group_id", ""))
         rows = self._face_frame_rows(group)
         if not rows:
             return 0
@@ -498,10 +615,15 @@ class IdentityIndexer(_LegacyIndexer):
             observations = provider.extract([Path(str(row["path"])) for row in rows])
         preferred = self._preferred_member(group)
         clip_id = str(preferred[0].get("clip_id", "") or "") if preferred else ""
-        return self._assign(
-            "face", str(group.get("group_id", "")), observations,
+        written = self._assign(
+            "face", group_id, observations,
             clip_id=clip_id, threshold=self.face_threshold,
         )
+        try:
+            self._prune_group_frame_cache(group_id, observations)
+        except Exception:
+            pass
+        return written
 
     def _run_speaker(self, group: dict[str, Any]) -> int:
         selected = self._preferred_member(group)

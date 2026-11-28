@@ -14,12 +14,19 @@ export function confidenceLabel(value: number): string {
   return `${Math.round(value * 100)}%`;
 }
 
+export function suggestionSourceLabel(source?: string): string {
+  if (source === "cast_album") return "相册匹配";
+  if (source === "visual_match") return "相似人脸";
+  return "台词推测";
+}
+
 function hasFaceCrop(row: IdentityRow): boolean {
   return row.kind === "face" && row.example?.portrait_available === true;
 }
 
-function portraitUrl(baseUrl: string, projectId: string, identityId: string): string {
-  return `${baseUrl.replace(/\/+$/, "")}/api/v1/projects/${encodeURIComponent(projectId)}/identities/${encodeURIComponent(identityId)}/portrait`;
+function portraitUrl(baseUrl: string, projectId: string, identityId: string, cacheBust = 0): string {
+  const base = `${baseUrl.replace(/\/+$/, "")}/api/v1/projects/${encodeURIComponent(projectId)}/identities/${encodeURIComponent(identityId)}/portrait`;
+  return cacheBust > 0 ? `${base}?t=${cacheBust}` : base;
 }
 
 export function IdentityPortrait({
@@ -28,6 +35,7 @@ export function IdentityPortrait({
   row,
   large = false,
   eager = false,
+  cacheBust = 0,
   title,
 }: {
   baseUrl: string;
@@ -35,6 +43,7 @@ export function IdentityPortrait({
   row: IdentityRow;
   large?: boolean;
   eager?: boolean;
+  cacheBust?: number;
   title: string;
 }) {
   const [failed, setFailed] = useState(false);
@@ -42,13 +51,13 @@ export function IdentityPortrait({
 
   useEffect(() => {
     setFailed(false);
-  }, [row.identity_id, row.updated_at]);
+  }, [row.identity_id, row.updated_at, cacheBust]);
 
   return (
     <span className={`identity-portrait ${large ? "is-large" : ""} is-${row.kind}`} data-ui-authority="identity-portrait">
       {available ? (
         <img
-          src={portraitUrl(baseUrl, projectId, row.identity_id)}
+          src={portraitUrl(baseUrl, projectId, row.identity_id, cacheBust)}
           alt={`${title} 人脸样本`}
           loading={eager ? "eager" : "lazy"}
           decoding="async"
@@ -85,7 +94,11 @@ export function IdentityCandidateRow({ baseUrl, projectId, row, index, selected,
       <IdentityPortrait baseUrl={baseUrl} projectId={projectId} row={row} title={title} />
       <span className="identity-row-copy">
         <strong>{title}</strong>
-        <small>{row.suggested_role_name ? `系统建议：${row.suggested_role_name}` : "待人工确认"}</small>
+        <small>
+          {row.suggested_role_name
+            ? `${suggestionSourceLabel(row.suggested_role_source)}：${row.suggested_role_name}`
+            : "待人工确认"}
+        </small>
       </span>
       <span className="identity-row-meta">
         <strong>{row.take_count} 个 Take</strong>

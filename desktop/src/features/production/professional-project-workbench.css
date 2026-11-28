@@ -159,6 +159,13 @@
   display: none;
 }
 
+.project-module-section-divider {
+  width: 28px;
+  height: 1px;
+  margin: 5px auto;
+  background: var(--mo-border-subtle);
+}
+
 .project-module-link {
   position: relative;
   display: grid;

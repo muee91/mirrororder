@@ -149,6 +149,7 @@ describe("Desktop settings information architecture", () => {
   });
 
   it("uses a single-column preference stack and keeps diagnostics subordinate", () => {
+    const settings = read("./SettingsStatusWorkbench.tsx");
     const css = read("./settings-preferences.css");
     expect(css).toContain(".settings-preference-stack");
     expect(css).toContain("width: min(900px");
@@ -156,5 +157,8 @@ describe("Desktop settings information architecture", () => {
     expect(css).toContain(".settings-advanced-diagnostics");
     expect(css).toContain('html[data-mirrororder-theme="light"]');
     expect(css).toContain('html[data-mirrororder-theme="dark"]');
+    expect(css).toContain(".settings-split-layout");
+    expect(css).toContain(".settings-general-card { overflow: visible; }");
+    expect(settings).toContain("SETTINGS_REFRESH_EVENT");
   });
 });

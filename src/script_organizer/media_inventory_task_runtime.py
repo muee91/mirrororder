@@ -710,6 +710,34 @@ def install_media_inventory_task_runtime() -> None:
                 result=result,
                 message=f"素材扫描完成 · {result['files_seen']} 个文件",
             )
+            # When the user adds a new local directory (e.g. a sibling WAV folder)
+            # to an already-synced media-directory project, automatically queue
+            # standalone recording alignment so recordings integrate seamlessly
+            # without requiring a separate patch button on the Sync page.
+            if getattr(config, "is_media_directory", False):
+                report = _read_json(Path(config.output_dir) / "sync" / "sync_report.json")
+                if str(report.get("status", "")) == "completed":
+                    from .sync_timeline_runtime import _unscanned_root_names
+
+                    refreshed_config = manager.project_loader(project_id)
+                    unscanned = _unscanned_root_names(refreshed_config, report)
+                    if unscanned:
+                        already_aligning = any(
+                            str(row.get("type", "")) == "align_recordings"
+                            and str(row.get("status", "")) in {"queued", "running"}
+                            for row in manager.list(project_id)
+                        )
+                        if not already_aligning:
+                            try:
+                                manager.submit(
+                                    project_id,
+                                    "align_recordings",
+                                    {},
+                                    idempotency_key=f"auto-align-recordings:{project_id}:{','.join(unscanned)}:{task_id}",
+                                    actor="system",
+                                )
+                            except Exception:
+                                pass
         except InventoryProjectionCancelled as error:
             manager._update(
                 config, task_id, status="cancelled", stage="inventory_projection_cancelled",

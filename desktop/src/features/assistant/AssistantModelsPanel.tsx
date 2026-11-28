@@ -27,6 +27,7 @@ interface ProviderPreset {
   label: string;
   provider: string;
   base_url: string;
+  supportsVision?: boolean;
   models: Record<ModelRole, string>;
 }
 
@@ -40,21 +41,11 @@ interface QuickConnectDraft {
 
 const PROVIDER_PRESETS: readonly ProviderPreset[] = [
   {
-    id: "deepseek",
-    label: "DeepSeek v4.1 (推荐)",
-    provider: "openai-compatible",
-    base_url: "https://api.deepseek.com/v1",
-    models: {
-      text: "deepseek-v4.1-flash",
-      vision: "deepseek-v4.1-flash",
-      embedding: "bge-m3",
-    },
-  },
-  {
     id: "gemini",
-    label: "Gemini",
+    label: "Gemini (多模态推荐)",
     provider: "gemini",
     base_url: "https://generativelanguage.googleapis.com",
+    supportsVision: true,
     models: {
       text: "gemini-2.5-flash",
       vision: "gemini-2.5-flash",
@@ -63,9 +54,10 @@ const PROVIDER_PRESETS: readonly ProviderPreset[] = [
   },
   {
     id: "openai",
-    label: "OpenAI",
+    label: "OpenAI (多模态)",
     provider: "openai",
     base_url: "https://api.openai.com/v1",
+    supportsVision: true,
     models: {
       text: "gpt-4.1-mini",
       vision: "gpt-4.1-mini",
@@ -77,10 +69,23 @@ const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     label: "本地 Ollama",
     provider: "local",
     base_url: "http://127.0.0.1:11434/v1",
+    supportsVision: true,
     models: {
       text: "qwen2.5:7b",
       vision: "qwen2.5vl:7b",
       embedding: "bge-m3",
+    },
+  },
+  {
+    id: "deepseek",
+    label: "DeepSeek (多模态)",
+    provider: "openai-compatible",
+    base_url: "https://api.deepseek.com/v1",
+    supportsVision: true,
+    models: {
+      text: "deepseek-v4.1-flash",
+      vision: "deepseek-v4.1-flash",
+      embedding: "",
     },
   },
 ];
@@ -245,9 +250,11 @@ export function AssistantModelsPanel({ baseUrl }: Props) {
       if (!cancelled) setMessage(error instanceof Error ? error.message : String(error));
     });
     globalThis.addEventListener(MODEL_ROUTING_CHANGED_EVENT, refreshRouting);
+    globalThis.addEventListener("mirrororder:settings-refresh", refreshRouting);
     return () => {
       cancelled = true;
       globalThis.removeEventListener(MODEL_ROUTING_CHANGED_EVENT, refreshRouting);
+      globalThis.removeEventListener("mirrororder:settings-refresh", refreshRouting);
     };
   }, [client]);
 
@@ -387,25 +394,60 @@ export function AssistantModelsPanel({ baseUrl }: Props) {
   async function applyQuickSetup(): Promise<void> {
     if (!payload || busy || quickTesting || !quickConnect.base_url.trim() || !quickConnect.model.trim()) return;
     setBusy(true);
-    setMessage("正在应用统一多模态连接…");
+    setMessage("正在应用模型连接…");
     try {
-      const quickConnection: ModelConnectionWrite = {
+      const selectedPreset = PROVIDER_PRESETS.find((preset) => preset.id === quickPresetId);
+      const supportsVision = selectedPreset?.supportsVision !== false;
+      const textConnection: ModelConnectionWrite = {
         enabled: true,
         provider: quickConnect.provider,
         base_url: quickConnect.base_url.trim(),
         model: quickConnect.model.trim(),
       };
-      if (quickConnect.api_key.trim()) quickConnection.api_key = quickConnect.api_key.trim();
+      if (quickConnect.api_key.trim()) textConnection.api_key = quickConnect.api_key.trim();
+      const prevVision = payload.connections.vision;
+      const visionConnection: ModelConnectionWrite = supportsVision
+        ? {
+            ...textConnection,
+            model: (selectedPreset && selectedPreset.models.vision && quickConnect.model.trim() === selectedPreset.models.text)
+              ? selectedPreset.models.vision
+              : textConnection.model,
+          }
+        : {
+            enabled: false,
+            provider: prevVision.provider || "local",
+            base_url: prevVision.base_url,
+            model: prevVision.model,
+          };
       const embedding = payload.connections.embedding;
       const next = await client.save({
-        text: { ...quickConnection },
-        vision: { ...quickConnection },
+        text: textConnection,
+        vision: visionConnection,
         embedding: {
           enabled: embedding.enabled,
           provider: embedding.provider || "openai-compatible",
           base_url: embedding.base_url,
           model: embedding.model,
         },
+      });
+      applyPayload(next);
+      setMessage("");
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function clearAllOverrides(): Promise<void> {
+    if (!payload || busy) return;
+    setBusy(true);
+    setMessage("正在清除外部覆盖，恢复自动/本地调度…");
+    try {
+      const next = await client.save({
+        text: { enabled: false, provider: payload.connections.text.provider || "openai-compatible", base_url: payload.connections.text.base_url, model: payload.connections.text.model },
+        vision: { enabled: false, provider: payload.connections.vision.provider || "local", base_url: payload.connections.vision.base_url, model: payload.connections.vision.model },
+        embedding: { enabled: false, provider: payload.connections.embedding.provider || "openai-compatible", base_url: payload.connections.embedding.base_url, model: payload.connections.embedding.model },
       });
       applyPayload(next);
       setMessage("");
@@ -426,11 +468,25 @@ export function AssistantModelsPanel({ baseUrl }: Props) {
     }
   }
 
+  const hasActiveOverrides = Boolean(payload && ROLES.some(({ role }) => payload.connections[role].enabled));
+
   return (
     <div className="production-panel model-connections-card assistant-routing-card">
       <div className="assistant-routing-heading">
         <h3>小镜当前运行方式</h3>
-        {payload ? <span className={`assistant-routing-mode mode-${payload.routing.mode}`}>{modeLabel(payload.routing.mode)}</span> : null}
+        <div className="assistant-routing-actions">
+          {hasActiveOverrides ? (
+            <button
+              type="button"
+              className="secondary assistant-routing-reset"
+              disabled={busy}
+              onClick={() => void clearAllOverrides()}
+            >
+              清除外部覆盖（恢复自动/本地）
+            </button>
+          ) : null}
+          {payload ? <span className={`assistant-routing-mode mode-${payload.routing.mode}`}>{modeLabel(payload.routing.mode)}</span> : null}
+        </div>
       </div>
 
       {message ? <p className="production-note assistant-routing-message">{message}</p> : null}

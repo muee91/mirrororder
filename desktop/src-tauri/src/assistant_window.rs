@@ -83,15 +83,44 @@ impl AssistantWindowState {
     }
 }
 
+fn apply_window_appearance(window: &WebviewWindow, appearance: &str) {
+    match appearance {
+        "light" => {
+            let _ = window.set_theme(Some(tauri::Theme::Light));
+            let _ = window.set_background_color(Some(tauri::window::Color(246, 247, 249, 255)));
+        }
+        "dark" => {
+            let _ = window.set_theme(Some(tauri::Theme::Dark));
+            let _ = window.set_background_color(Some(tauri::window::Color(24, 27, 29, 255)));
+        }
+        _ => {
+            let _ = window.set_theme(None);
+        }
+    }
+}
+
 fn ensure_xiaojing_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     if let Some(window) = app.get_webview_window(XIAOJING_WINDOW) {
         return Ok(window);
     }
 
-    let always_on_top = app
-        .state::<AssistantWindowState>()
-        .lock_inner()?
-        .always_on_top;
+    let (always_on_top, appearance) = {
+        let state = app.state::<AssistantWindowState>();
+        let inner = state.lock_inner()?;
+        (
+            inner.always_on_top,
+            inner
+                .snapshot
+                .as_ref()
+                .map(|s| s.appearance.clone())
+                .unwrap_or_default(),
+        )
+    };
+    let bg = if appearance == "dark" {
+        tauri::window::Color(24, 27, 29, 255)
+    } else {
+        tauri::window::Color(246, 247, 249, 255)
+    };
     let builder = WebviewWindowBuilder::new(
         app,
         XIAOJING_WINDOW,
@@ -104,7 +133,7 @@ fn ensure_xiaojing_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     .always_on_top(always_on_top)
     .visible_on_all_workspaces(true)
     .shadow(true)
-    .background_color(tauri::window::Color(9, 11, 15, 255))
+    .background_color(bg)
     .visible(false);
     #[cfg(target_os = "macos")]
     let builder = builder
@@ -112,6 +141,7 @@ fn ensure_xiaojing_window(app: &AppHandle) -> Result<WebviewWindow, String> {
         .hidden_title(true);
 
     let window = builder.build().map_err(|error| error.to_string())?;
+    apply_window_appearance(&window, &appearance);
     let window_clone = window.clone();
     window.on_window_event(move |event| {
         if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -302,7 +332,8 @@ pub async fn xiaojing_sync_context(
     let state = app.state::<AssistantWindowState>();
     let mut inner = state.lock_inner()?;
     inner.snapshot = Some(snapshot.clone());
-    if app.get_webview_window(XIAOJING_WINDOW).is_some() {
+    if let Some(window) = app.get_webview_window(XIAOJING_WINDOW) {
+        apply_window_appearance(&window, &snapshot.appearance);
         app.emit_to(XIAOJING_WINDOW, CONTEXT_UPDATED, snapshot)
             .map_err(|error| error.to_string())?;
     }

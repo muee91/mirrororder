@@ -11,6 +11,7 @@
 """
 import numpy as np, pandas as pd, os, sys
 from multiprocessing import Pool
+from scipy.fft import irfft, next_fast_len, rfft, rfftfreq
 from scipy.signal import correlate as scipy_correlate
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -113,25 +114,96 @@ def decimate(x, factor=2):
 def preemph(x, k=0.97):
     return np.concatenate([[x[0]], x[1:] - k * x[:-1]])
 
+def gcc_phat_offset(a, b, sr=SR, beta=0.85, low_hz=250.0, high_hz=3400.0):
+    """Speech-band regularized GCC-PHAT offset: pos_a = pos_b + offset."""
+    if len(a) < sr or len(b) < sr:
+        return None, 0.0
+    a = preemph(a - a.mean()).astype(np.float64, copy=False)
+    b = preemph(b - b.mean()).astype(np.float64, copy=False)
+    n = next_fast_len(len(a) + len(b) - 1)
+    A = rfft(a, n=n)
+    B = rfft(b, n=n)
+    G = A * np.conj(B)
+
+    freqs = rfftfreq(n, d=1.0 / sr)
+    hi = min(float(high_hz), float(sr) * 0.45)
+    lo = float(low_hz)
+    band = (freqs >= lo) & (freqs <= hi)
+    band_weight = np.zeros_like(freqs, dtype=np.float64)
+    if np.any(band):
+        band_weight[band] = 1.0
+        # 50 Hz cosine roll-off edges
+        lo_edge = (freqs >= max(0.0, lo - 50.0)) & (freqs < lo)
+        if np.any(lo_edge):
+            band_weight[lo_edge] = 0.5 * (1.0 - np.cos(np.pi * (freqs[lo_edge] - (lo - 50.0)) / 50.0))
+        hi_edge = (freqs > hi) & (freqs <= hi + 50.0)
+        if np.any(hi_edge):
+            band_weight[hi_edge] = 0.5 * (1.0 + np.cos(np.pi * (freqs[hi_edge] - hi) / 50.0))
+        band_energy = float(np.sum(np.abs(G[band])))
+    else:
+        band_energy = 0.0
+
+    if band_energy <= 1e-12:
+        band_weight = np.ones_like(freqs, dtype=np.float64)
+        band_weight[0] = 0.0
+        band = freqs > 0.0
+
+    mag = np.abs(G)
+    reg = float(np.median(mag[band])) * 1e-3 + 1e-12
+    W = (G * band_weight) / (np.power(mag, beta) + reg)
+    cc = irfft(W, n=n)
+
+    if len(b) > 1:
+        c = np.concatenate([cc[n - (len(b) - 1) :], cc[: len(a)]])
+    else:
+        c = cc[: len(a)]
+
+    k = int(np.argmax(np.abs(c)))
+    dk = 0.0
+    if 0 < k < len(c) - 1:
+        y0, y1, y2 = abs(float(c[k - 1])), abs(float(c[k])), abs(float(c[k + 1]))
+        denom = y0 - 2.0 * y1 + y2
+        if abs(denom) > 1e-12:
+            dk = max(-0.5, min(0.5, 0.5 * (y0 - y2) / denom))
+    lag = (k + dk) - (len(b) - 1)
+    offset = -lag / sr
+
+    excl = slice(max(0, k - 5 * sr), min(len(c), k + 5 * sr))
+    mask = np.ones(len(c), bool)
+    mask[excl] = False
+    med = float(np.median(np.abs(c[mask]))) + 1e-12
+    conf = float(np.abs(c[k]) / med)
+    return float(offset), conf
+
+
+def _legacy_corr_offset(a, b, sr=SR):
+    if len(a) < sr or len(b) < sr:
+        return None, 0.0
+    a = preemph(a - a.mean()); b = preemph(b - b.mean())
+    a = a / (np.linalg.norm(a) + 1e-9); b = b / (np.linalg.norm(b) + 1e-9)
+    c = scipy_correlate(a, b, mode="full", method="fft")
+    k = int(np.argmax(np.abs(c)))
+    lag = k - (len(b) - 1)
+    offset = -lag / sr
+    excl = slice(max(0, k - 5*sr), min(len(c), k + 5*sr))
+    mask = np.ones(len(c), bool); mask[excl] = False
+    med = np.median(np.abs(c[mask])) + 1e-12
+    conf = float(np.abs(c[k]) / med)
+    return offset, conf
+
+
 def corr_offset(a, b, sr=SR):
     """Real-time offset of a relative to b: pos_a = pos_b + offset.
     (Verified: corr_offset returns pos_a - pos_b, NOT pos_b - pos_a.)
     a, b: float32 mono arrays at sr."""
     if len(a) < sr or len(b) < sr:
         return None, 0.0
-    a = preemph(a - a.mean()); b = preemph(b - b.mean())
-    a = a / (np.linalg.norm(a) + 1e-9); b = b / (np.linalg.norm(b) + 1e-9)
-    c = scipy_correlate(a, b, mode="full", method="fft")
-    # np.correlate/scipy 'full' convention: index k -> lag k-(len(b)-1);
-    # empirically lag = a_start - b_start, so offset (a_start - b_start) = -lag
-    k = int(np.argmax(np.abs(c)))
-    lag = k - (len(b) - 1)
-    offset = -lag / sr
-    # confidence: peak / median of |c| outside +/-5s around peak
-    excl = slice(max(0, k - 5*sr), min(len(c), k + 5*sr))
-    mask = np.ones(len(c), bool); mask[excl] = False
-    med = np.median(np.abs(c[mask])) + 1e-12
-    conf = float(np.abs(c[k]) / med)
+    offset, conf = gcc_phat_offset(a, b, sr=sr)
+    if conf >= 8.0 and offset is not None:
+        return offset, conf
+    leg_offset, leg_conf = _legacy_corr_offset(a, b, sr=sr)
+    if leg_offset is not None and leg_conf > conf:
+        return leg_offset, leg_conf
     return offset, conf
 
 # ---------------------------------------------------------------- matching

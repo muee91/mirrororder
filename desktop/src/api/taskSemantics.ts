@@ -48,6 +48,7 @@ export function taskFamilyKey(task: ProjectTaskRecord): string {
     case "prepare_project":
     case "media_inventory_scan":
     case "multicam_sync":
+    case "align_recordings":
     case "auto_resolve":
     case "semantic_index":
     case "audit":

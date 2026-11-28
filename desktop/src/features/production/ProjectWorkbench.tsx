@@ -134,6 +134,7 @@ function pageLabel(page: ProductionPage): string {
   if (canonical === "sync-task") return "同步任务";
   if (canonical === "sync-inspect") return "同步核对";
   if (canonical === "sync-delivery") return "同步工程交付";
+  if (canonical === "identity") return "演员图库";
   if (canonical === "takes") return "素材库 / Take 详情";
   if (canonical === "timeline") return "选片组接";
   for (const area of Object.values(AREAS)) {
@@ -228,7 +229,7 @@ export function ProjectWorkbench({
   const master = syncTimeline.ready ? syncTimeline : snapshot?.timeline ?? syncTimeline;
   const syncBlocked = project.input_kind === "media-directory" && !master.ready;
   const visiblePage = syncBlocked
-    && !["sync-task", "media-library", "media-binding"].includes(page) ? "sync-task" : page;
+    && !["sync-task", "media-library", "media-binding", "identity"].includes(page) ? "sync-task" : page;
 
   const area = areaForPage(visiblePage);
   const currentSelection = selection.projectId === project.project_id ? selection : { projectId: project.project_id };
@@ -560,20 +561,17 @@ export function ProjectWorkbench({
         <div className="professional-project-identity" data-tauri-drag-region>
           {projectNavigation ?? <strong>{project.name || project.project_id}</strong>}
           {visiblePage.startsWith("sync-") ? (
-            <div className="workbench-subbar sync-workbench-subbar" aria-label="同步工作区" data-tauri-drag-region="no-drag">
-              {visiblePage === "sync-inspect" ? <span className="professional-project-context-subtitle" aria-live="polite">同步核对</span> : null}
-              {visiblePage === "sync-delivery" ? <>
-                <button type="button" className="workbench-subbar-link" onClick={() => navigate("sync-inspect")}>同步核对</button>
-                <span className="professional-project-context-subtitle" aria-live="polite">导出到剪辑软件</span>
-              </> : null}
-              {visiblePage === "sync-task" ? <span className="professional-project-context-subtitle" aria-live="polite">同步任务</span> : null}
-            </div>
-          ) : ["media-library", "takes", "identity", "media-binding"].includes(visiblePage) ? (
+            <nav className="workbench-subbar sync-workbench-subbar" aria-label="同步工作区" data-tauri-drag-region="no-drag">
+              <button type="button" className="workbench-subbar-link" aria-current={visiblePage === "sync-task" ? "page" : undefined} onClick={() => navigate("sync-task")}>同步任务</button>
+              <button type="button" className="workbench-subbar-link" aria-current={visiblePage === "sync-inspect" ? "page" : undefined} disabled={!master.ready} title={master.ready ? "听看核对与漂移修正" : "同步完成后开放核对"} onClick={() => navigate("sync-inspect")}>同步核对</button>
+              <button type="button" className="workbench-subbar-link" aria-current={visiblePage === "sync-delivery" ? "page" : undefined} disabled={!master.ready} title={master.ready ? "导出多轨同步母版与 NLE 工程" : "同步完成后开放导出"} onClick={() => navigate("sync-delivery")}>导出工程</button>
+            </nav>
+          ) : ["media-library", "takes", "media-binding"].includes(visiblePage) ? (
             <nav className="workbench-subbar material-workbench-subbar" aria-label="素材工作区" data-tauri-drag-region="no-drag">
               {visiblePage === "media-library" ? <span className="professional-project-context-subtitle" aria-live="polite">素材库</span> : <>
                 <button type="button" className="workbench-subbar-link" onClick={() => navigate("media-library")}>← 返回素材库</button>
                 <span className="professional-project-context-subtitle" aria-live="polite">
-                  {visiblePage === "media-binding" ? "换盘重连" : visiblePage === "takes" ? "Take 镜次" : "演员与角色"}
+                  {visiblePage === "media-binding" ? "换盘重连" : "Take 镜次"}
                 </span>
               </>}
             </nav>
@@ -586,7 +584,7 @@ export function ProjectWorkbench({
           ) : (
             <span className="professional-project-context-subtitle" aria-live="polite">{pageLabel(visiblePage)}</span>
           )}
-          {returnPage && returnPage !== visiblePage && visiblePage !== "media-binding" && !(returnPage === "media-library" && ["takes", "identity"].includes(visiblePage)) && !syncBlocked && <button type="button" className="secondary"
+          {returnPage && returnPage !== visiblePage && visiblePage !== "media-binding" && !(returnPage === "media-library" && visiblePage === "takes") && !syncBlocked && <button type="button" className="secondary"
             data-tauri-drag-region="no-drag"
             onClick={() => { navigate(returnPage); setReturnPage(null); }}>返回{pageLabel(returnPage)}</button>}
         </div>
@@ -650,6 +648,7 @@ export function ProjectWorkbench({
               initialInspector={inspectionStart}
               onMulticamSync={runMulticamSync} showDelivery={false}
               onTimelineUpdated={() => void refreshSyncTimeline()}
+              onRepair={() => navigate("media-binding")}
               onOpenDelivery={() => navigate("sync-delivery")}
               onOpenSyncTask={() => navigate("sync-task")} />
           ) : null}
@@ -707,6 +706,7 @@ export function ProjectWorkbench({
               focusIntent={currentIntent?.workspace === "script" ? currentIntent : null}
               onSelectionChange={(groupId, clipId, scriptSegmentId) => updateSelection({ groupId, clipId, scriptSegmentId })}
               onOpenMaterial={(groupId, clipId) => focusTake(groupId, "material", clipId, currentSelection.scriptSegmentId)}
+              onOpenIdentity={() => navigate("identity")}
               onOpenSlate={(groupId, clipId, scriptSegmentId) => {
                 focusTake(groupId, "material", clipId, scriptSegmentId);
                 setSlateFocus({

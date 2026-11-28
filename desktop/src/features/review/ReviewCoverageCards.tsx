@@ -16,7 +16,34 @@ import { finalDecision, type AngleSlateFact, type ReviewSlateFacts, type SlateRe
 import type { EditorialState } from "../../api/planning";
 import type { ScriptTakeProjection } from "../material-script/model";
 import { scriptLineText } from "../script/scriptSemantics";
+import { extractTakeRoles, rolesForClip } from "../script/scriptRoles";
 import "./review-coverage-cards.css";
+
+function confirmedTakeRoles(take: ReviewTakeGroup): string[] {
+  const seen = new Set<string>();
+  const roles: string[] = [];
+  for (const tag of extractTakeRoles(take)) {
+    if (!tag.confirmed || tag.disposition === "extra" || tag.disposition === "ignored") continue;
+    const name = tag.roleName.trim();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    roles.push(name);
+  }
+  return roles;
+}
+
+function confirmedClipRoles(take: ReviewTakeGroup, clipId: string): string[] {
+  const seen = new Set<string>();
+  const roles: string[] = [];
+  for (const tag of rolesForClip(take, clipId)) {
+    if (!tag.confirmed || tag.disposition === "extra" || tag.disposition === "ignored") continue;
+    const name = tag.roleName.trim();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    roles.push(name);
+  }
+  return roles;
+}
 
 type LineRelation = "mapped" | "candidate" | "context";
 
@@ -74,11 +101,12 @@ function Passage({ text }: { text: string }) {
 type SpeechCue = { text: string; sourceStart?: number };
 type ReadSpeech = (clipId: string) => Promise<SpeechEvidence>;
 
-function CoverageCamera({ angle, projectId, mediaUrl, aspectKey, aspects, suppliedCue, clauses, readSpeech, onWatch, slate, adjacent }: {
+function CoverageCamera({ angle, projectId, mediaUrl, aspectKey, aspects, suppliedCue, clauses, readSpeech, onWatch, slate, adjacent, roles }: {
   angle: ReviewAngle; projectId: string; mediaUrl: string; suppliedCue?: SpeechCue; clauses: readonly string[];
   aspectKey: string; aspects: Map<string, number>;
   slate?: AngleSlateFact;
   readSpeech?: ReadSpeech; onWatch: (time?: number) => void; adjacent: boolean;
+  roles: readonly string[];
 }) {
   const camera = cameraPresentation(angle.camera);
   const media = mediaCardFromAngle(angle);
@@ -117,11 +145,14 @@ function CoverageCamera({ angle, projectId, mediaUrl, aspectKey, aspects, suppli
   return <div className="review-coverage-camera" ref={ref}
     data-frame={availability ? "unavailable" : aspect === undefined ? "pending" : aspect < 1 ? "portrait" : "measured"}
     style={{ "--review-camera-aspect": aspect ?? 1 } as CSSProperties}>
-    <button type="button" title={media.name} aria-describedby={previewId} aria-label={`查看${camera.label} · ${media.name}${availability ? ` · ${availability}` : ""}`}
+    <button type="button" title={roles.length ? `${media.name} · 出镜：${roles.join("、")}` : media.name} aria-describedby={previewId} aria-label={`查看${camera.label} · ${media.name}${availability ? ` · ${availability}` : ""}`}
       onClick={() => onWatch(time)}>
       <ReviewAngleFrame angle={angle} sourceStart={time} mediaUrl={mediaUrl} onAspectChange={recordAspect} descriptionId={previewId} />
       <span className="review-coverage-camera-info">
         <span className="review-coverage-filename">{media.name}</span>
+        {roles.length > 0 && <span className="review-coverage-camera-roles" title={`出镜角色：${roles.join("、")}`}>
+          {roles.slice(0, 2).join("·")}{roles.length > 2 ? ` +${roles.length - 2}` : ""}
+        </span>}
         {availability ? <small>{availability}</small> : <StudioIcon name="play" size={13} />}
       </span>
     </button>
@@ -198,6 +229,7 @@ export function ReviewCoverageCards({
         else if (confirmedTogether) relationText = "已确认同拍";
         else if (block?.type === "action" && relation === "mapped" && !actionConfirmed) relationText += " · 动作待核";
 
+        const takeRoles = confirmedTakeRoles(take);
         return <article className="review-coverage-card" aria-label={label} aria-current={selected ? "true" : undefined}
           ref={selected ? selectedCard : undefined}>
           <header className="review-coverage-card-head">
@@ -215,6 +247,14 @@ export function ReviewCoverageCards({
                 data-mapping-source={relation === "mapped" ? take.effective_mapping.source : undefined}>
                 {relationText}
               </span>
+              {takeRoles.length > 0 && (
+                <span className="review-coverage-roles" title={`已确认出镜角色：${takeRoles.join("、")}`}>
+                  {takeRoles.slice(0, 3).map((name) => (
+                    <span className="review-role-chip" key={name}>{name}</span>
+                  ))}
+                  {takeRoles.length > 3 ? <span className="review-role-chip is-more">+{takeRoles.length - 3}</span> : null}
+                </span>
+              )}
             </div>
           </header>
 
@@ -227,6 +267,7 @@ export function ReviewCoverageCards({
                   return <CoverageCamera key={aspectKey} angle={angle} projectId={projectId} slate={slate?.angles.get(angle.clip_id)}
                     aspects={aspects} aspectKey={aspectKey} mediaUrl={mediaUrl} suppliedCue={adjacent ? undefined : angleEvidence?.(take, angle)}
                     clauses={cameraClauses} readSpeech={relation || adjacent ? readSpeech : undefined} adjacent={adjacent}
+                    roles={confirmedClipRoles(take, angle.clip_id)}
                     onWatch={(time) => time === undefined ? onWatch(take, angle.clip_id) : onWatch(take, angle.clip_id, time)} />;
                 })}</div>
               ))}

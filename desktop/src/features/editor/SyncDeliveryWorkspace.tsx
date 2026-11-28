@@ -60,7 +60,8 @@ export function SyncDeliveryWorkspace({ baseUrl, syncTimeline, onInspect, onSync
         consecutiveErrors = 0;
         setError("");
         setManifest(result);
-        polling = result.artifacts.some(item => item.task?.status === "queued" || item.task?.status === "running");
+        const rebuildActive = result.rebuild_task?.status === "queued" || result.rebuild_task?.status === "running";
+        polling = rebuildActive || result.artifacts.some(item => item.task?.status === "queued" || item.task?.status === "running");
         if (polling) timer = setTimeout(() => void load(), 1200);
       } catch (reason) {
         if (cancelled) return;
@@ -78,6 +79,21 @@ export function SyncDeliveryWorkspace({ baseUrl, syncTimeline, onInspect, onSync
     setError("");
     try {
       await client.createResolveDelivery(syncTimeline.project_id);
+      setLastRequest(value => value + 1);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setBusyTarget("");
+    }
+  }
+
+  async function rebuildStandard(targets?: Array<"premiere" | "final-cut" | "jianying">) {
+    if (!canGenerate) return;
+    const key = targets?.length === 1 ? targets[0] : "all-standard";
+    setBusyTarget(key);
+    setError("");
+    try {
+      await client.rebuildStandardDelivery(syncTimeline.project_id, targets);
       setLastRequest(value => value + 1);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
@@ -148,10 +164,32 @@ export function SyncDeliveryWorkspace({ baseUrl, syncTimeline, onInspect, onSync
 
         <dl className="sync-delivery-summary">
           <div><dt>母版版本</dt><dd>{syncVersion ? <code title={syncVersion}>{syncVersion.slice(0, 12)}</code> : "待确认"}</dd></div>
+          <div><dt>偏移 / 录音版</dt><dd><code>r{manifest?.offset_revision ?? syncTimeline.offset_revision ?? 0}</code> / <code>r{manifest?.recording_alignment_revision ?? syncTimeline.recordings?.alignment_revision ?? 0}</code></dd></div>
           <div><dt>机位</dt><dd>{syncTimeline.cameras.join(" / ") || "待确认"}</dd></div>
-          <div><dt>视频片段</dt><dd>{syncTimeline.clip_count.toLocaleString()}</dd></div>
           <div><dt>时间基</dt><dd>{frameRate}</dd></div>
         </dl>
+
+        {manifest?.delivery_state === "stale" && (
+          <div className="sync-delivery-stale-banner" role="status">
+            <span>当前存在未同步到标准交换文件的人工偏移或录音确认，旧版文件已保留。</span>
+            <button
+              type="button"
+              disabled={!canGenerate || Boolean(busyTarget) || manifest.rebuild_task?.status === "queued" || manifest.rebuild_task?.status === "running"}
+              onClick={() => void rebuildStandard()}
+            >
+              {manifest.rebuild_task?.status === "running" || manifest.rebuild_task?.status === "queued"
+                ? manifest.rebuild_task.message || "正在重生成全部标准工程…"
+                : busyTarget === "all-standard"
+                  ? "提交重生成中…"
+                  : "一键按当前修正版重生成全部标准工程（PR / FCP / 剪映）"}
+            </button>
+          </div>
+        )}
+        {manifest?.rebuild_task?.status === "failed" && manifest.rebuild_task.error && (
+          <div className="sync-delivery-error" role="alert">
+            <span>重生成标准工程失败：{manifest.rebuild_task.error}</span>
+          </div>
+        )}
 
         {["unconfirmed", "partial"].includes(recordingStatus.state) && <div className="sync-delivery-recordings">
           <span>独立录音 · {recordingStatus.label}</span>
@@ -188,29 +226,77 @@ export function SyncDeliveryWorkspace({ baseUrl, syncTimeline, onInspect, onSync
             </header>
             <dl className="sync-delivery-file">
               {item.filename && <div><dt>文件名</dt><dd title={item.filename}>{item.filename}</dd></div>}
+              {item.receipt && (
+                <div>
+                  <dt>校验回执</dt>
+                  <dd>
+                    偏移 <code>r{item.receipt.offset_revision}</code> · 录音 <code>r{item.receipt.recording_alignment_revision}</code> ·{" "}
+                    {item.receipt.validation_status === "passed" ? "校验通过" : item.receipt.validation_status} ·{" "}
+                    <code>{item.receipt.sha256_prefix}</code>
+                  </dd>
+                </div>
+              )}
               {item.details?.audio_segments !== undefined && <div><dt>独立同期声</dt><dd>{item.details.audio_segments ? `${item.details.audio_segments} 段` : "尚未确认上轨"}</dd></div>}
               {item.details?.camera_audio_tracks !== undefined && <div><dt>机内音轨</dt><dd>{item.details.camera_audio_tracks} 条</dd></div>}
             </dl>
 
             <div className="sync-delivery-preflight">
-              <h4>导入后核对</h4>
-              <p>{item.details?.conversion_instruction || TARGET_HELP[item.target] || "在目标软件中核对机位和音轨。"}</p>
+              <h4>导入前预检</h4>
+              {item.preflight_checks?.length ? (
+                <ul className="sync-delivery-preflight-list">
+                  {item.preflight_checks.map(check => (
+                    <li key={check.code} data-level={check.level}>
+                      <strong>{check.label}</strong>
+                      <span>{check.message}</span>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p>{item.details?.conversion_instruction || TARGET_HELP[item.target] || "在目标软件中核对机位和音轨。"}</p>
+              )}
               {item.details?.relocation_instruction && <p>{item.details.relocation_instruction}</p>}
               {item.details?.diagnostics?.map(diagnostic => <p key={diagnostic.code} role="status">{diagnostic.message}</p>)}
               {item.task?.error && !item.available && <p className="sync-delivery-error" role="alert">{item.task.error}</p>}
             </div>
 
             <div className="sync-delivery-actions">
-              {item.available ? <button type="button"
-                disabled={!isTauri() || Boolean(busyTarget)}
-                aria-label={`显示 ${item.label} ${item.stale ? "旧版文件" : "工程文件"}`}
-                onClick={() => void revealArtifact(item.local_path, item.target)}>
-                {busyTarget === item.target ? "打开中…" : item.stale ? "显示旧版文件" : "显示工程文件"}
-              </button> : item.target === "davinci" && <button type="button"
-                disabled={!canGenerate || !manifest.ready || !isTauri() || running || Boolean(busyTarget)}
-                onClick={() => void createResolveDelivery()}>
-                {running || busyTarget === item.target ? "生成中…" : item.task?.error ? "重试 Resolve 交付" : "在 Resolve 生成"}
-              </button>}
+              {item.target === "davinci" ? (
+                <>
+                  {(!item.available || item.stale) && (
+                    <button type="button"
+                      disabled={!canGenerate || !manifest.ready || !isTauri() || running || Boolean(busyTarget)}
+                      onClick={() => void createResolveDelivery()}>
+                      {running || busyTarget === "davinci" ? "生成中…" : item.stale ? "按当前修正版重新生成 Resolve 工程" : item.task?.error ? "重试 Resolve 交付" : "在 Resolve 生成"}
+                    </button>
+                  )}
+                  {item.available && (
+                    <button type="button" className={item.stale ? "secondary" : undefined}
+                      disabled={!isTauri() || Boolean(busyTarget)}
+                      aria-label={`显示 ${item.label} ${item.stale ? "旧版文件" : "工程文件"}`}
+                      onClick={() => void revealArtifact(item.local_path, item.target)}>
+                      {busyTarget === item.target ? "打开中…" : item.stale ? "显示旧版文件" : "显示工程文件"}
+                    </button>
+                  )}
+                </>
+              ) : (
+                <>
+                  {(!item.available || item.stale) && (
+                    <button type="button"
+                      disabled={!canGenerate || !manifest.ready || Boolean(busyTarget) || manifest.rebuild_task?.status === "queued" || manifest.rebuild_task?.status === "running"}
+                      onClick={() => void rebuildStandard([item.target as "premiere" | "final-cut" | "jianying"])}>
+                      {busyTarget === item.target ? "提交中…" : item.stale ? `按当前修正版重新生成 ${item.label}` : `生成 ${item.label}`}
+                    </button>
+                  )}
+                  {item.available && (
+                    <button type="button" className={item.stale ? "secondary" : undefined}
+                      disabled={!isTauri() || Boolean(busyTarget)}
+                      aria-label={`显示 ${item.label} ${item.stale ? "旧版文件" : "工程文件"}`}
+                      onClick={() => void revealArtifact(item.local_path, item.target)}>
+                      {busyTarget === item.target ? "打开中…" : item.stale ? "显示旧版文件" : "显示工程文件"}
+                    </button>
+                  )}
+                </>
+              )}
               {item.unavailable_reason === "media_roots_unbound" && onRepair && <button type="button" className="secondary" onClick={onRepair}>检查本机目录</button>}
               {item.unavailable_reason === "file_missing" && <button type="button" className="secondary" onClick={onSyncTask}>检查同步任务</button>}
             </div>

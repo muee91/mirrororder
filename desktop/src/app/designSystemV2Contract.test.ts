@@ -132,6 +132,11 @@ describe("MirrorOrder Design System v2 contract", () => {
     const overlayRailIndex = v2.indexOf("html[data-macos-overlay=\"true\"] .global-sidebar");
     expect(overlayRailIndex).toBeGreaterThan(sidebarResetIndex);
     expect(v2.slice(overlayRailIndex)).toContain("padding-top: 38px;");
+    const topbarResetIndex = v2.lastIndexOf("html[data-mirrororder-theme] .mirrororder-redesign-shell .app-global-topbar");
+    const overlayTopbarIndex = v2.lastIndexOf("html[data-macos-overlay=\"true\"][data-mirrororder-theme] .mirrororder-redesign-shell .app-global-topbar");
+    expect(topbarResetIndex).toBeGreaterThan(-1);
+    expect(overlayTopbarIndex).toBeGreaterThan(topbarResetIndex);
+    expect(v2.slice(overlayTopbarIndex)).toContain("padding-inline-start: 34px;");
     const library = read("../features/projects/ProjectLibrary.tsx");
     expect(library.match(/className="project-primary-nav"/g)).toHaveLength(1);
     expect(library).not.toContain('title="协作"');

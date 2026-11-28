@@ -283,3 +283,65 @@ def test_reviewed_take_never_triggers_extra_camera_asr(monkeypatch, tmp_path):
     assert stats["asr_escalation_attempted_groups"] == 0
     assert stats["asr_escalation_attempted_clips"] == 0
     assert stats["asr_escalation_skipped_reviewed_groups"] >= 1
+
+
+def test_chinese_homophone_and_dialect_asr_errors_match_script(tmp_path):
+    script = [
+        ScriptSegment("s1", 1, "1-01", 1, "dialogue", "许长安", "许长安，别听许二河瞎扯，这事儿没完。", ""),
+        ScriptSegment("s2", 1, "1-01", 2, "dialogue", "许二河", "大哥你放心，我今天肯定把账算清楚。", ""),
+        ScriptSegment("s3", 2, "2-01", 1, "dialogue", "路人", "今天天气真不错，咱们去公园散步吧。", ""),
+    ]
+    # Heavy homophone + zh/z + n/l + an/ang ASR errors
+    transcript = Transcript(
+        "b1",
+        "B001",
+        "f",
+        "徐常安别听许二合瞎撤这事没玩",
+        (TranscriptSegment(1.0, 5.0, "徐常安别听许二合瞎撤这事没玩"),),
+    )
+    config = _config(tmp_path)
+    result = match_group(
+        _group("g1"),
+        {"b1": transcript},
+        script,
+        config,
+        build_script_window_index(script),
+    )
+    assert result
+    assert result[0].script_segment_id == "s1"
+    assert result[0].total_score >= 0.70
+
+    # Multi-line homophone window
+    multi_transcript = Transcript(
+        "b2",
+        "B002",
+        "f",
+        "徐常安别听许二合瞎撤这事没玩 大哥你放心我今天肯定把张算亲楚",
+        (TranscriptSegment(1.0, 8.0, "徐常安别听许二合瞎撤这事没玩 大哥你放心我今天肯定把张算亲楚"),),
+    )
+    multi_res = match_group(
+        _group("g2", "b2"),
+        {"b2": multi_transcript},
+        script,
+        config,
+        build_script_window_index(script),
+    )
+    assert multi_res
+    assert any(c.script_segment_ids == ("s1", "s2") for c in multi_res)
+
+    # Unrelated line of similar length must not false-match
+    unrelated = Transcript(
+        "b3",
+        "B003",
+        "f",
+        "明天早上八点我们在公司门口集合出发",
+        (TranscriptSegment(1.0, 4.0, "明天早上八点我们在公司门口集合出发"),),
+    )
+    no_res = match_group(
+        _group("g3", "b3"),
+        {"b3": unrelated},
+        script,
+        config,
+        build_script_window_index(script),
+    )
+    assert not no_res

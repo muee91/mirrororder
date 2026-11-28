@@ -37,7 +37,12 @@ export function CollaborationPanel({ baseUrl }: Props) {
     }
   }
 
-  useEffect(() => { void reload(); }, [client]);
+  useEffect(() => {
+    void reload();
+    const onGlobalRefresh = () => { void reload(true); };
+    globalThis.addEventListener("mirrororder:settings-refresh", onGlobalRefresh);
+    return () => globalThis.removeEventListener("mirrororder:settings-refresh", onGlobalRefresh);
+  }, [client]);
 
   async function update(user: CollaborationUser, values: { role?: CollaborationRole; status?: CollaborationStatus }): Promise<void> {
     if (locked) return;

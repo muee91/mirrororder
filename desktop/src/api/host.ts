@@ -154,6 +154,19 @@ export interface ReviewEditorialState {
   editorial_decision?: unknown;
 }
 
+export interface ReviewPersonObservation {
+  identity_id: string;
+  label: string;
+  role_name: string;
+  confidence: number;
+  start: number;
+  end: number;
+  confirmed: boolean;
+  clip_id?: string;
+  portrait_available?: boolean;
+  disposition?: "active" | "extra" | "ignored" | string;
+}
+
 export interface ReviewTakeGroup {
   group_id: string;
   parent_group_id: string;
@@ -166,7 +179,7 @@ export interface ReviewTakeGroup {
   cameras: string[];
   angles: ReviewAngle[];
   transcript: { text: string; source: string };
-  people: { faces: unknown[]; speakers: unknown[] };
+  people: { faces: ReviewPersonObservation[]; speakers: ReviewPersonObservation[] };
   candidates: ReviewCandidate[];
   context: { episode_ids: number[]; script_segment_ids: string[] };
   automatic_state: ReviewAutomaticState;

@@ -21,6 +21,7 @@ import { projectionOf } from "../material-script/model";
 import { TakeInspector, takePlaybackBounds } from "../material-script/TakeInspector";
 import { useReviewModelSnapshot } from "../material-script/useReviewModelSnapshot";
 import { isPlaceableScriptBlock } from "../script/scriptSemantics";
+import { extractTakeRoles, rolesForClip } from "../script/scriptRoles";
 import { evidenceLocation, type EvidenceReference } from "../production/evidenceLocation";
 import type { ProductionNavigationIntent, ProductionSelectionContext } from "../production/productionNavigation";
 import { cameraPresentation } from "../media/cameraPresentation";
@@ -83,6 +84,7 @@ type FinderState = {
   viewPreference: ResultView | null;
   takeViewQuery: string | null;
   episode: number | null;
+  roleFilter?: string;
   includeEpisodeCandidates: boolean;
   hideNg: boolean;
   showScriptRail: boolean;
@@ -96,7 +98,7 @@ type FinderState = {
 const INITIAL_FINDER: FinderState = {
   mode: null, recovery: null, outlineEpisode: null, outlineQuery: "", onlyMissing: false,
   filter: "all", query: "", searchScope: "all", viewPreference: null, takeViewQuery: null,
-  episode: null, includeEpisodeCandidates: false, hideNg: false, showScriptRail: false, activeSegmentId: null,
+  episode: null, roleFilter: "", includeEpisodeCandidates: false, hideNg: false, showScriptRail: false, activeSegmentId: null,
   sortPreference: null, activeScene: null, unmappedActive: false, comparisonIds: [],
 };
 
@@ -193,6 +195,32 @@ function coordinateTerm(term: string): [keyof TakeFields, string] | null {
   return unit && value ? [fields[unit], value] : null;
 }
 
+function confirmedTakeRoles(take: ReviewTakeGroup): string[] {
+  const seen = new Set<string>();
+  const roles: string[] = [];
+  for (const tag of extractTakeRoles(take)) {
+    if (!tag.confirmed || tag.disposition === "extra" || tag.disposition === "ignored") continue;
+    const name = tag.roleName.trim();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    roles.push(name);
+  }
+  return roles;
+}
+
+function confirmedClipRoles(take: ReviewTakeGroup, clipId: string): string[] {
+  const seen = new Set<string>();
+  const roles: string[] = [];
+  for (const tag of rolesForClip(take, clipId)) {
+    if (!tag.confirmed || tag.disposition === "extra" || tag.disposition === "ignored") continue;
+    const name = tag.roleName.trim();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    roles.push(name);
+  }
+  return roles;
+}
+
 function takeSearchText(
   take: ReviewTakeGroup,
   facts: ReviewSlateFacts | undefined,
@@ -201,6 +229,7 @@ function takeSearchText(
 ): string {
   return normalizedQuery([
     take.transcript.text,
+    ...confirmedTakeRoles(take),
     fields?.episode && `第${fields.episode}集 ${fields.episode}集`,
     fields?.scene && `${fields.scene} ${fields.scene}场 场${fields.scene}`,
     fields?.shot && `${fields.shot}镜 镜${fields.shot}`,
@@ -267,6 +296,7 @@ export function ReviewWorkspace({
   const [finder, setFinder] = useState(saved?.finder ?? INITIAL_FINDER);
   const { filter, query, searchScope, viewPreference, takeViewQuery, episode, includeEpisodeCandidates, hideNg,
     activeScene, activeSegmentId, sortPreference, unmappedActive, comparisonIds, showScriptRail } = finder;
+  const roleFilter = finder.roleFilter ?? "";
   function updateFinder(values: Partial<FinderState>) {
     setFinder((previous) => ({ ...previous, ...values }));
   }
@@ -454,6 +484,25 @@ export function ReviewWorkspace({
       scriptTextByTake.get(take.group_id) ?? "")];
   })), [model, slateByGroup, slateFacts, slateSuggestions, scriptTextByTake]);
 
+  const confirmedRolesByTake = useMemo(() => {
+    const next = new Map<string, string[]>();
+    for (const take of model?.take_groups ?? []) {
+      const roles = confirmedTakeRoles(take);
+      if (roles.length) next.set(take.group_id, roles);
+    }
+    return next;
+  }, [model]);
+
+  const availableRoles = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const roles of confirmedRolesByTake.values()) {
+      for (const name of roles) counts.set(name, (counts.get(name) ?? 0) + 1);
+    }
+    return [...counts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "zh-CN"))
+      .map(([name, count]) => ({ name, count }));
+  }, [confirmedRolesByTake]);
+
   const attentionTiers = useMemo(() => {
     const tiers = { blocking: 0, stale: 0, watch: 0 };
     for (const take of model?.take_groups ?? []) {
@@ -512,10 +561,11 @@ export function ReviewWorkspace({
       if (segmentTakeIds && (!segmentTakeIds.has(take.group_id) || (!isCoverage && activeScriptBlock
         && !scriptScoped(take.group_id, activeScriptBlock.episode)))) return false;
       if (hideNg && facts?.take?.status === "ng") return false;
+      if (roleFilter && !(confirmedRolesByTake.get(take.group_id)?.includes(roleFilter))) return false;
       return true;
     });
-  }, [activeScene, activeScriptBlock, activeSegmentId, coordinates, episode, episodesByTake, fieldsById, filter,
-    finder.recovery, hideNg, includeEpisodeCandidates, isCoverage, model, placesById, projection, slateFacts, slateReadState, unmappedActive]);
+  }, [activeScene, activeScriptBlock, activeSegmentId, confirmedRolesByTake, coordinates, episode, episodesByTake, fieldsById, filter,
+    finder.recovery, hideNg, includeEpisodeCandidates, isCoverage, model, placesById, projection, roleFilter, slateFacts, slateReadState, unmappedActive]);
 
   const groupIds = useMemo(() => eligibleTakes.length === model?.take_groups.length
     ? undefined : eligibleTakes.map((take) => take.group_id), [eligibleTakes, model]);
@@ -1113,7 +1163,7 @@ export function ReviewWorkspace({
           <div className="review-search-wrap">
             <StudioIcon name="search" size={15} />
             <input className="review-search-input" value={query} aria-label="搜索审阅素材"
-              placeholder="搜台词、画面、场号或文件名"
+              placeholder="搜台词、角色、画面、场号或文件名"
               onChange={(event) => changeSearch({ query: event.target.value })} />
             {query && <button type="button" className="review-search-clear" aria-label="清除搜索"
               onClick={() => changeSearch({ query: "" })}>
@@ -1143,6 +1193,23 @@ export function ReviewWorkspace({
               <option value="team_pending">团队意见待裁决</option>
             </optgroup>
           </select>
+          {availableRoles.length > 0 && (
+            <select
+              className="mo-select review-role-filter"
+              aria-label="按出镜角色筛选"
+              title="仅筛选已确认出镜或发声的角色"
+              value={roleFilter}
+              onChange={(event) => {
+                updateFinder({ roleFilter: event.target.value });
+                resetScopeSelection();
+              }}
+            >
+              <option value="">全部角色</option>
+              {availableRoles.map(({ name, count }) => (
+                <option key={name} value={name}>{name} ({count})</option>
+              ))}
+            </select>
+          )}
           <button type="button" className="secondary mo-toolbar-button review-hide-ng" aria-pressed={hideNg} title="仅隐藏整条被场记标为 NG 的 Take"
             onClick={() => { updateFinder({ hideNg: !hideNg, filter: !hideNg && filter === "slate_ng" ? "all" : filter }); resetScopeSelection(); }}>隐藏场记 NG</button>
         </div>
@@ -1202,12 +1269,12 @@ export function ReviewWorkspace({
               return hit ? { text: hit.result.snippet, sourceStart: takePlaybackBounds(angle, project.project_id,
                 take.group_id, evidenceLocation(project.project_id, hit.result)).start } : undefined;
             }} /> : <div className="review-coverage-empty" role="status">
-            <strong>{!model.take_groups.length ? "项目中还没有素材组" : query || filter !== "all" || hideNg ? "当前筛选没有匹配的素材"
+            <strong>{!model.take_groups.length ? "项目中还没有素材组" : query || filter !== "all" || hideNg || roleFilter ? "当前筛选没有匹配的素材"
               : finder.recovery ? "这个范围还没有素材组" : "这段剧本还没有关联素材"}</strong>
             <p>{!model.take_groups.length ? "导入原片并生成素材组后，可以在这里逐段核对。"
-              : query || filter !== "all" || hideNg ? "清除素材筛选后，可以继续核对当前剧本段。"
+              : query || filter !== "all" || hideNg || roleFilter ? "清除素材筛选后，可以继续核对当前剧本段。"
               : finder.recovery === "all" ? "可以从左侧选择其他剧本段。" : "可以扩大查找范围，找到对应画面后再关联到这段剧本。"}</p>
-            {(query || filter !== "all" || hideNg) && <button className="secondary" onClick={() => updateFinder({ query: "", filter: "all", hideNg: false })}>清除素材筛选</button>}
+            {(query || filter !== "all" || hideNg || roleFilter) && <button className="secondary" onClick={() => updateFinder({ query: "", filter: "all", hideNg: false, roleFilter: "" })}>清除素材筛选</button>}
           </div>}
         </section>
       </main> : <main
@@ -1349,6 +1416,7 @@ export function ReviewWorkspace({
                 const namedAngle = filenameQuery ? take.angles.find((angle) => normalizedQuery(angle.name).includes(contentQuery)) : undefined;
                 const rowFile = (namedAngle ?? take.angles[0])?.name;
                 const excerpt = take.transcript.text;
+                const takeRoles = confirmedRolesByTake.get(take.group_id) ?? [];
                 return (
                   <Fragment key={take.group_id}>
                     {showScene && <h4 className="review-queue-scene">{scene}</h4>}
@@ -1385,19 +1453,31 @@ export function ReviewWorkspace({
                             onClick={() => toggleComparison(take.group_id)}>{comparing ? "已加入" : "对比"}</button>
                         </div>
                         <ReviewFootageStatus take={take} facts={facts} readState={slateReadState} />
+                        {takeRoles.length > 0 && (
+                          <div className="review-take-roles" aria-label="已确认出镜角色" title={`出镜角色：${takeRoles.join("、")}`}>
+                            {takeRoles.slice(0, 3).map((name) => (
+                              <span className="review-role-chip" key={name}>{name}</span>
+                            ))}
+                            {takeRoles.length > 3 ? <span className="review-role-chip is-more">+{takeRoles.length - 3}</span> : null}
+                          </div>
+                        )}
                         {take.angles.length > 0 && <div className="review-take-cameras" role="group" aria-label={`${takeLabel} 机位`}>
                           {takeCameraSlots(take.angles).map((slot) => (
                             <div className="review-camera-slot" key={slot.key}>
                               {slot.angles.map((angle) => {
                                 const cameraLabel = cameraAngleLabel(angle, take.angles);
+                                const clipRoles = confirmedClipRoles(take, angle.clip_id);
+                                const angleTitle = clipRoles.length ? `${cameraLabel} · ${clipRoles.join("、")} · ${angle.name}` : angle.name;
                                 return <button className="review-take-camera" key={angle.clip_id} type="button"
-                                  title={angle.name} tabIndex={selected ? 0 : -1} aria-label={`播放 ${cameraLabel} · ${angle.name}`}
+                                  title={angleTitle} tabIndex={selected ? 0 : -1} aria-label={`播放 ${cameraLabel} · ${angle.name}`}
                                   data-camera-tone={slot.tone}
                                   aria-pressed={selected && activeAngle?.clip_id === angle.clip_id}
                                   onClick={() => playTakeAngle(take, angle)}>
                                   <ReviewAngleFrame angle={angle} sourceStart={scriptCueForAngle(take, angle)?.range.start}
                                     mediaUrl={connection.mediaUrl(project.project_id, angle.clip_id)} />
-                                  <span className="review-camera-label" aria-hidden="true">{cameraLabel}</span>
+                                  <span className="review-camera-label" aria-hidden="true">
+                                    {clipRoles.length ? `${cameraLabel}·${clipRoles[0]}` : cameraLabel}
+                                  </span>
                                 </button>;
                               })}
                             </div>
@@ -1432,7 +1512,7 @@ export function ReviewWorkspace({
               {model.take_groups.length > 0 && <button type="button" className="secondary" onClick={() => {
                 changeSearch({ query: "", searchScope: "all" });
                 updateFinder({ filter: "all", activeScene: null, activeSegmentId: null, sortPreference: null,
-                  viewPreference: null, unmappedActive: false, hideNg: false, episode: null });
+                  viewPreference: null, unmappedActive: false, hideNg: false, episode: null, roleFilter: "" });
               }}>清除筛选</button>}
             </div>
           ) : null}
@@ -1474,9 +1554,15 @@ export function ReviewWorkspace({
                   {selectedTake.angles.map((angle) => {
                     const camera = cameraPresentation(angle.camera);
                     const label = cameraAngleLabel(angle, selectedTake.angles);
+                    const clipRoles = confirmedClipRoles(selectedTake, angle.clip_id);
+                    const roleSummary = clipRoles.slice(0, 2).join("·");
+                    const titleText = clipRoles.length ? `${label} · 出镜：${clipRoles.join("、")} · ${angle.name}` : angle.name;
                     return <button type="button" key={angle.clip_id} data-camera-tone={camera.tone}
-                      aria-pressed={activeAngle?.clip_id === angle.clip_id} aria-label={`选择 ${label} · ${angle.name}`} title={angle.name}
-                      onClick={() => selectAngle(angle.clip_id)}>{label}</button>;
+                      aria-pressed={activeAngle?.clip_id === angle.clip_id} aria-label={`选择 ${label} · ${angle.name}`} title={titleText}
+                      onClick={() => selectAngle(angle.clip_id)}>
+                      {label}
+                      {roleSummary ? <span className="review-monitor-camera-role"> · {roleSummary}</span> : null}
+                    </button>;
                   })}
                 </div>
                 {selectedTake.angles.length > 1 && <button type="button" className="secondary mo-toolbar-button review-multicam-open" onClick={() => openMulticam(selectedTake)}>多机位同看</button>}

@@ -263,6 +263,199 @@ def _review_gaps(tracks: list[dict[str, Any]], timebase: dict[str, Any]) -> list
     return gaps
 
 
+_REVIEW_REASONS = {
+    "time_varying_lag": "检测到时变漂移（可能存在掉帧或时钟不一致）",
+    "cameras_disagree": "多机位参考声波位置冲突",
+    "ambiguous_multiday_waveform": "跨拍摄日存在多个相似声波峰",
+    "ambiguous_camera_position": "同机位存在多处相似声波峰",
+    "crosses_deleted_common_gap": "录音跨越了已压缩的共同停拍间隙",
+    "weak_or_ambiguous_waveform": "声波相关性较弱或存在歧义",
+    "insufficient_anchor_corroboration": "锚点佐证不足",
+}
+
+_REASON_LABELS = {
+    **_REVIEW_REASONS,
+    "outside_active_camera_coverage": "录音位于有效机位画面覆盖范围之外",
+    "duration_channel_or_budget_unsupported": "时长、声道数或计算预算超出自动对齐范围",
+    "original_range_outside_master": "录音时间范围超出同步母版",
+    "original_window_boundary_unverified": "音频边界采样验证未通过",
+    "original_identity_changed": "音频文件身份在测量期间发生变化",
+    "budget_incomplete": "自动对齐达到单次计算预算上限",
+    "zero_length_segment": "量化后有效帧数为零",
+    "insufficient_or_excess_references": "可用参考机位数量不足或超出上限",
+    "no_unambiguous_bounded_waveform_match": "未找到无歧义的声波匹配",
+}
+
+
+def _reason_label(reason: str) -> str:
+    if not reason:
+        return ""
+    return _REASON_LABELS.get(reason, reason)
+
+
+def _recording_evidence_metrics(entry: dict[str, Any]) -> tuple[float | None, float | None, float | None]:
+    waveform = _as_dict(entry.get("waveform"))
+    if not waveform:
+        return None, None, None
+    correlations: list[float] = []
+    alternates: list[float] = []
+    for item in _as_list(waveform.get("evidence")):
+        row = _as_dict(item)
+        for win in _as_list(row.get("windows")):
+            w = _as_dict(win)
+            c = w.get("correlation")
+            a = w.get("alternate_correlation")
+            if isinstance(c, (int, float)) and math.isfinite(c):
+                correlations.append(float(c))
+            if isinstance(a, (int, float)) and math.isfinite(a):
+                alternates.append(float(a))
+    if not correlations:
+        return None, None, None
+    min_corr = round(min(correlations), 4)
+    max_alt = round(max(alternates), 4) if alternates else None
+    margin = round(min_corr - max_alt, 4) if max_alt is not None else None
+    return min_corr, max_alt, margin
+
+
+def _recording_triage(
+    report: dict[str, Any],
+    task_id: str,
+    candidates: list[dict[str, Any]],
+    placements: list[dict[str, Any]],
+) -> tuple[dict[str, int], dict[str, dict[str, Any]]]:
+    alignment = _as_dict(report.get("recording_alignment"))
+    evidence_by_id: dict[str, dict[str, Any]] = {}
+    if not task_id or not alignment.get("sync_task_id") or alignment.get("sync_task_id") == task_id:
+        for raw in _as_list(alignment.get("evidence")):
+            row = _as_dict(raw)
+            mid = _text(row.get("media_id"))
+            if mid:
+                evidence_by_id[mid] = row
+
+    placed_ids = {row["media_id"] for row in placements}
+    confirmation_source = _text(alignment.get("confirmation_source"))
+    summary = {"locked": 0, "needs_review": 0, "unmatched": 0, "excluded": 0}
+    evidence_summary: dict[str, dict[str, Any]] = {}
+
+    for cand in candidates:
+        mid = cand["media_id"]
+        ev = evidence_by_id.get(mid, {})
+        role = _as_dict(cand.get("audio_role_hint"))
+        reason = _text(ev.get("reason"))
+        corr, alt_corr, margin = _recording_evidence_metrics(ev)
+
+        if cand.get("status") != "unverified_candidate" or role.get("sync_eligible") is False:
+            triage = "excluded"
+            reason_label = "非同步源（音乐/音效或不可读文件）" if role.get("sync_eligible") is False else "文件无效或无法读取"
+        elif mid in placed_ids:
+            triage = "locked"
+            reason_label = ""
+            q_err = ev.get("quantization_error_frames")
+            q_bad = False
+            if isinstance(q_err, list) and len(q_err) == 2 and q_err[1]:
+                q_bad = abs(float(q_err[0]) / float(q_err[1])) > 0.4
+            if confirmation_source == "automatic_waveform.v1" and ((margin is not None and margin < 0.15) or q_bad):
+                triage = "needs_review"
+                reason = reason or ("low_correlation_margin" if (margin is not None and margin < 0.15) else "quantization_offset")
+                reason_label = "自动对齐裕度较低，建议声相分裂复核" if (margin is not None and margin < 0.15) else "帧量化误差较大，建议复核"
+        elif reason in _REVIEW_REASONS:
+            triage = "needs_review"
+            reason_label = _reason_label(reason)
+        else:
+            triage = "unmatched"
+            reason_label = _reason_label(reason) or "尚未对齐到同步母版"
+
+        summary[triage] += 1
+        cand["triage"] = triage
+        if reason:
+            cand["reason"] = reason
+        if reason_label:
+            cand["reason_label"] = reason_label
+        if corr is not None:
+            cand["correlation"] = corr
+        evidence_summary[mid] = {
+            "triage": triage,
+            "reason": reason,
+            "reason_label": reason_label,
+            "correlation": corr,
+            "alternate_correlation": alt_corr,
+            "margin": margin,
+            "basis": _text(ev.get("basis")) or confirmation_source or "",
+        }
+
+    for placement in placements:
+        mid = placement["media_id"]
+        info = evidence_summary.get(mid)
+        if info:
+            placement["triage"] = info["triage"]
+            if info["reason_label"]:
+                placement["reason_label"] = info["reason_label"]
+            if info["correlation"] is not None:
+                placement["correlation"] = info["correlation"]
+
+    return summary, evidence_summary
+
+
+def _video_anomalies(tracks: list[dict[str, Any]], triage_summary: dict[str, int] | None) -> dict[str, Any]:
+    unknown_camera_clips: list[dict[str, Any]] = []
+    missing_timecode_clips: list[dict[str, Any]] = []
+    missing_tc_total = 0
+    manual_offset_clips: list[dict[str, Any]] = []
+
+    for track in tracks:
+        tid = _text(track.get("track_id"))
+        cam = _text(track.get("camera"))
+        for clip in _as_list(track.get("clips")):
+            cid = _text(clip.get("clip_id"))
+            name = _text(clip.get("name"))
+            start = float(clip.get("timeline_start", 0.0) or 0.0)
+            if cam == "?":
+                unknown_camera_clips.append({
+                    "kind": "unknown_camera",
+                    "track_id": tid,
+                    "clip_id": cid,
+                    "name": name,
+                    "timeline_start": start,
+                    "reason_label": "未识别机位，需在素材库确认机位",
+                })
+            if not _text(clip.get("timecode")):
+                missing_tc_total += 1
+                if len(missing_timecode_clips) < 200:
+                    missing_timecode_clips.append({
+                        "kind": "missing_timecode",
+                        "track_id": tid,
+                        "clip_id": cid,
+                        "name": name,
+                        "timeline_start": start,
+                        "reason_label": "缺少设备时间码，已按音频互相关对齐",
+                    })
+            if clip.get("manual_offset_frames"):
+                manual_offset_clips.append({
+                    "kind": "manual_offset",
+                    "track_id": tid,
+                    "clip_id": cid,
+                    "name": name,
+                    "timeline_start": start,
+                    "delta_frames": int(clip.get("manual_offset_frames") or 0),
+                    "reason_label": f"已人工微调 {int(clip.get('manual_offset_frames') or 0):+d} 帧",
+                })
+
+    rec_review = int((triage_summary or {}).get("needs_review", 0) or 0)
+    rec_unmatched = int((triage_summary or {}).get("unmatched", 0) or 0)
+    return {
+        "unknown_camera_clips": unknown_camera_clips,
+        "missing_timecode_clips": missing_timecode_clips,
+        "manual_offset_clips": manual_offset_clips,
+        "counts": {
+            "unknown_camera": len(unknown_camera_clips),
+            "missing_timecode": missing_tc_total,
+            "manual_offset": len(manual_offset_clips),
+            "recording_needs_review": rec_review,
+            "recording_unmatched": rec_unmatched,
+        },
+    }
+
+
 def sync_recordings(report: dict[str, Any], task_id: str) -> dict[str, Any] | None:
     inventory = _as_dict(report.get("recording_inventory"))
     alignment = _as_dict(report.get("recording_alignment"))
@@ -301,6 +494,7 @@ def sync_recordings(report: dict[str, Any], task_id: str) -> dict[str, Any] | No
         }
         candidates.append(candidate)
     known = {row["media_id"] for row in placements}
+    triage_summary, evidence_by_media = _recording_triage(report, task_id, candidates, placements)
     return {
         "candidate_count": len(candidates),
         "unplaced_count": sum(row.get("media_id") not in known for row in candidates),
@@ -308,6 +502,8 @@ def sync_recordings(report: dict[str, Any], task_id: str) -> dict[str, Any] | No
         "candidates": candidates,
         "placements": placements,
         "alignment_revision": int(_number(_as_dict(report.get("recording_alignment")).get("revision"), 0)),
+        "triage_summary": triage_summary,
+        "evidence_by_media": evidence_by_media,
     }
 
 
@@ -802,6 +998,44 @@ def _snapshot_path(config: Any, task_id: str) -> Path | None:
 _BOUND_READ_TRACKS = _read_tracks
 
 
+def _unscanned_root_names(config: Any, report: dict[str, Any]) -> list[str]:
+    """Return basenames of existing local media roots not yet scanned in sync_report."""
+    configured = tuple(getattr(config, "media_roots", ()) or ())
+    if not configured and getattr(config, "media_root", None):
+        configured = (config.media_root,)
+    if not configured:
+        return []
+    reported_raw = _as_list(report.get("media_roots"))
+    if not reported_raw and report.get("media_root"):
+        reported_raw = [report.get("media_root")]
+    reported: set[str] = set()
+    for item in reported_raw:
+        text = _text(item)
+        if not text:
+            continue
+        try:
+            reported.add(str(Path(text).expanduser().resolve()))
+        except OSError:
+            reported.add(text)
+    unscanned: list[str] = []
+    seen_names: set[str] = set()
+    for root in configured:
+        try:
+            path = Path(root).expanduser()
+            if not path.is_dir():
+                continue
+            resolved = str(path.resolve())
+        except OSError:
+            continue
+        if resolved in reported:
+            continue
+        name = path.name or resolved
+        if name not in seen_names:
+            seen_names.add(name)
+            unscanned.append(name)
+    return unscanned
+
+
 def sync_timeline_cache_key(project_id: str, project: Any, tasks: list[object]) -> tuple[Any, ...] | None:
     from .web_server import _file_signature
 
@@ -845,9 +1079,10 @@ def sync_timeline_cache_key(project_id: str, project: Any, tasks: list[object]) 
                         return None
                     if entry.name.endswith("_compressed.tsv"):
                         paths.append(Path(entry.path))
+    configured_roots = tuple(str(root) for root in (getattr(project.config, "media_roots", ()) or ()))
     return (
         project_id, str(output), bool(getattr(project.config, "is_media_directory", False)),
-        getattr(project, "analysis_revision", ""), task_signature,
+        getattr(project, "analysis_revision", ""), task_signature, configured_roots,
         tuple((path, _file_signature(path)) for path in sorted(paths)),
     )
 
@@ -929,12 +1164,14 @@ def build_sync_timeline(project: Any, tasks: Iterable[object]) -> dict[str, Any]
         "task": _safe_task(latest_task),
         "recordings": recordings,
         "recording_summary": recording_summary,
+        "unscanned_root_names": _unscanned_root_names(config, report) if ready else [],
         "tracks": tracks,
         "cameras": cameras,
         "clip_count": sum(int(track.get("clip_count", 0) or 0) for track in tracks),
         "duration_seconds": duration_seconds,
         "timebase": timebase,
         "review_gaps": _review_gaps(tracks, timebase),
+        "anomalies": _video_anomalies(tracks, (recordings or {}).get("triage_summary")),
         "previous_master": previous,
         "offset_revision": offsets["revision"],
         "offset_history": offsets["history"][-10:],
@@ -963,6 +1200,63 @@ def cache_previous_sync_timeline(config: Any, project_id: str, tasks: Iterable[d
             "timeline": result,
             "read_at_ms": int(datetime.now(timezone.utc).timestamp() * 1000),
         })
+
+
+def _build_preflight_checks(
+    *,
+    target: str,
+    ready: bool,
+    roots: tuple[Path, ...],
+    timeline: dict[str, Any],
+    report: dict[str, Any],
+    stale: bool,
+    available: bool,
+    audio_embedded: bool,
+    receipt: dict[str, Any] | None,
+) -> list[dict[str, str]]:
+    checks: list[dict[str, str]] = []
+    if not roots:
+        checks.append({"code": "media_roots", "level": "block", "label": "本机素材目录", "message": "本机素材目录未登记，无法解析交付路径。"})
+    else:
+        checks.append({"code": "media_roots", "level": "pass", "label": "本机素材目录", "message": f"已绑定 {len(roots)} 个本机素材目录。"})
+
+    timebase = _as_dict(timeline.get("timebase"))
+    if timebase.get("status") == "confirmed":
+        num = timebase.get("numerator")
+        den = timebase.get("denominator")
+        fps_text = f"{num} fps" if den == 1 else f"{num}/{den} fps"
+        checks.append({"code": "timebase", "level": "pass", "label": "母版时间基", "message": f"已确认 {fps_text}。"})
+    else:
+        checks.append({"code": "timebase", "level": "block", "label": "母版时间基", "message": "母版帧率尚未确认。"})
+
+    unknown_count = int((_as_dict(timeline.get("anomalies")).get("counts") or {}).get("unknown_camera", 0) or 0)
+    if unknown_count > 0:
+        checks.append({"code": "unknown_camera", "level": "warn", "label": "未分类机位", "message": f"有 {unknown_count} 条视频未识别机位，建议先在素材库归类。"})
+
+    rec_summary = _as_dict(timeline.get("recording_summary"))
+    rec_status = _text(rec_summary.get("status"))
+    if rec_status == "confirmed":
+        checks.append({"code": "recordings", "level": "pass", "label": "独立录音", "message": f"{rec_summary.get('placed_count', 0)} 段独立 WAV 已全部对齐。"})
+    elif rec_status in {"partial", "unconfirmed"}:
+        checks.append({"code": "recordings", "level": "warn", "label": "独立录音", "message": f"尚有 {rec_summary.get('unplaced_count', 0)} 条独立 WAV 未上轨，机内参考声不替代原录音。"})
+
+    if stale:
+        checks.append({"code": "offset_sync", "level": "warn", "label": "版本一致性", "message": "已有人工偏移或新确认录音，请重新生成后再导入剪辑软件。"})
+    elif available and receipt:
+        checks.append({"code": "offset_sync", "level": "pass", "label": "版本一致性", "message": f"已包含偏移 r{receipt.get('offset_revision', 0)} 与录音 r{receipt.get('recording_alignment_revision', 0)}。"})
+
+    if target == "premiere":
+        checks.append({"code": "premiere_multicam", "level": "pass" if available else "warn", "label": "Premiere 导入", "message": "导入 FCP7 XML 后，在项目面板右键序列选择「创建多机位源序列」；竖屏素材请核对序列分辨率。"})
+    elif target == "final-cut":
+        checks.append({"code": "fcpxml_validation", "level": "pass" if (receipt or {}).get("validation_status") == "passed" else "warn", "label": "FCPXML 结构", "message": "使用相对路径与 <mc-clip> 负 lane 挂载原 WAV，建议在 Final Cut Pro 实机核对机位切换。"})
+    elif target == "jianying":
+        checks.append({"code": "jianying_compat", "level": "warn", "label": "剪映专业版", "message": "优先使用标准 FCPXML 导入（不依赖加密草稿），Windows/macOS 需按实际版本验收。"})
+    elif target == "davinci":
+        checks.append({"code": "davinci_multicam", "level": "pass" if available and not stale else "warn", "label": "Resolve 转换", "message": "导入 DRP 后在媒体池将原片时间线转换为多机位片段，并核对原 WAV 音轨。"})
+
+    if not ready:
+        checks.insert(0, {"code": "sync_not_ready", "level": "block", "label": "同步状态", "message": "多机位同步尚未完成。"})
+    return checks
 
 
 def build_sync_delivery_artifacts(project: Any, tasks: Iterable[object]) -> dict[str, Any]:
@@ -1009,9 +1303,22 @@ def build_sync_delivery_artifacts(project: Any, tasks: Iterable[object]) -> dict
     if recording_alignment_current and not auto_audio_already_embedded:
         stale_reasons.append("recording_alignment_after_sync_export")
     standard_delivery_stale = bool(stale_reasons)
-    export_dirs = {Path(root).resolve() / "交付" for root in roots}
-    if version:
-        export_dirs = {directory / f"同步-{version}" for directory in export_dirs} if re.fullmatch(r"[0-9a-f]{32}", version) else set()
+    recording_alignment_revision = int(_number(recording_alignment.get("revision"), 0)) if recording_alignment_current else 0
+    standard_state = _as_dict(report.get("standard_delivery_state"))
+    standard_targets = _as_dict(standard_state.get("targets"))
+
+    export_dirs: set[Path] = set()
+    allowed_versions: set[str] = set()
+    if version and re.fullmatch(r"[0-9a-f]{32}", version):
+        allowed_versions.add(version)
+    for tgt_info in standard_targets.values():
+        t_ver = _text(_as_dict(tgt_info).get("delivery_version"))
+        if t_ver and re.fullmatch(r"[0-9a-f]{32}", t_ver):
+            allowed_versions.add(t_ver)
+    if allowed_versions:
+        export_dirs = {Path(root).resolve() / "交付" / f"同步-{ver}" for root in roots for ver in allowed_versions}
+    elif not version:
+        export_dirs = {Path(root).resolve() / "交付" for root in roots}
 
     def safe_file(field: str, expected_name: str) -> tuple[str, str]:
         if not ready:
@@ -1038,25 +1345,79 @@ def build_sync_delivery_artifacts(project: Any, tasks: Iterable[object]) -> dict
     )
     from .nle_delivery.resolve_delivery import resolve_artifact
 
-    files = [resolve_artifact(project, task, ready)]
+    davinci_item = resolve_artifact(
+        project,
+        task,
+        ready,
+        offset_revision=offset_revision,
+        recording_alignment_revision=recording_alignment_revision,
+    )
+    davinci_item["preflight_checks"] = _build_preflight_checks(
+        target="davinci",
+        ready=ready,
+        roots=tuple(Path(r) for r in roots),
+        timeline=timeline,
+        report=report,
+        stale=bool(davinci_item.get("stale")),
+        available=bool(davinci_item.get("available")),
+        audio_embedded=bool((davinci_item.get("details") or {}).get("audio_segments")),
+        receipt=None,
+    )
+    files = [davinci_item]
+    any_standard_stale = False
     for target, label, key, filename, format_name in kinds:
         local_path, unavailable_reason = safe_file(key, filename)
+        tgt_receipt = _as_dict(standard_targets.get(target))
+        tgt_current = (
+            bool(tgt_receipt)
+            and _text(tgt_receipt.get("sync_task_id")) == sync_task_id
+            and int(_number(tgt_receipt.get("offset_revision"), -1)) == offset_revision
+            and int(_number(tgt_receipt.get("recording_alignment_revision"), -1)) == recording_alignment_revision
+            and bool(local_path)
+        )
+        item_stale = False if tgt_current else standard_delivery_stale
+        if item_stale:
+            any_standard_stale = True
         audio_note = ""
-        if audio_embedded.get(key):
+        if audio_embedded.get(key) or tgt_receipt.get("audio_embedded"):
             audio_note = " · 多机位 + 已对齐原 WAV"
         elif report.get("recording_inventory"):
             audio_note = " · 视频/机内参考声，未写入独立录音"
+        receipt_summary = {
+            "delivery_version": _text(tgt_receipt.get("delivery_version")),
+            "offset_revision": int(_number(tgt_receipt.get("offset_revision"), 0)),
+            "recording_alignment_revision": int(_number(tgt_receipt.get("recording_alignment_revision"), 0)),
+            "sha256_prefix": _text(tgt_receipt.get("sha256"))[:12],
+            "validation_status": _text(tgt_receipt.get("validation_status")),
+            "generated_at": _text(tgt_receipt.get("generated_at")),
+        } if tgt_receipt else None
         files.append({
             "target": target,
             "label": label,
             "format": format_name + audio_note,
             "filename": filename,
             "available": bool(local_path),
-            "stale": standard_delivery_stale,
-            "stale_reason": "、".join(stale_reasons),
+            "stale": item_stale,
+            "stale_reason": "、".join(stale_reasons) if item_stale else "",
             "local_path": local_path,
             "unavailable_reason": unavailable_reason,
+            "receipt": receipt_summary,
+            "preflight_checks": _build_preflight_checks(
+                target=target,
+                ready=ready,
+                roots=tuple(Path(r) for r in roots),
+                timeline=timeline,
+                report=report,
+                stale=item_stale,
+                available=bool(local_path),
+                audio_embedded=bool(audio_embedded.get(key) or tgt_receipt.get("audio_embedded")),
+                receipt=receipt_summary,
+            ),
         })
+    rebuild_candidates = [
+        row for row in task_history if isinstance(row, dict) and _text(row.get("type")) == "sync_delivery_rebuild"
+    ]
+    latest_rebuild = _safe_task(max(rebuild_candidates, key=_timestamp)) if rebuild_candidates else None
     return {
         "contract": SYNC_DELIVERY_CONTRACT,
         "project_id": _text(getattr(project, "project_id", "")),
@@ -1066,8 +1427,10 @@ def build_sync_delivery_artifacts(project: Any, tasks: Iterable[object]) -> dict
         "sync_version": version,
         "sync_task_id": sync_task_id,
         "offset_revision": offset_revision,
-        "delivery_state": "stale" if standard_delivery_stale else "current",
-        "stale_reasons": stale_reasons,
+        "recording_alignment_revision": recording_alignment_revision,
+        "delivery_state": "stale" if any_standard_stale else "current",
+        "stale_reasons": stale_reasons if any_standard_stale else [],
+        "rebuild_task": latest_rebuild,
         "validation": "generated_files_only_nle_round_trip_not_verified",
     }
 

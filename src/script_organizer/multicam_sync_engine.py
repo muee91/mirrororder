@@ -836,3 +836,173 @@ def run_multicam_sync(
     check_cancelled()
     update_progress(total_steps, total_steps)
     return report
+
+
+def run_recording_alignment_only(
+    config: ProjectConfig,
+    log: Callable[[str], None] | None = None,
+    progress: Callable[[int, int], None] | None = None,
+    cancel_requested: Callable[[], bool] | None = None,
+    *,
+    workspace_id: str = "",
+    project_id: str = "",
+) -> dict[str, Any]:
+    """Discover and align independent WAV recordings onto an already-synced video master.
+
+    This avoids re-running the full multi-camera video sync when the user adds a
+    separate recording folder (e.g. a sibling WAV directory) after video sync has
+    already completed.
+    """
+
+    def check_cancelled() -> None:
+        if cancel_requested is not None and cancel_requested():
+            raise ResourceCancelled("独立录音对齐已按请求取消")
+
+    def emit(text: str) -> None:
+        if log:
+            log(text)
+
+    def update_progress(done: int, total: int) -> None:
+        if progress:
+            progress(done, total)
+
+    check_cancelled()
+    report_dir = config.output_dir / "sync"
+    report_path = report_dir / "sync_report.json"
+    if not report_path.is_file():
+        raise ValueError("尚未完成多机位视频同步，请先运行多机位同步。")
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    if not isinstance(report, dict) or str(report.get("status", "")) != "completed":
+        raise ValueError("当前同步母版未就绪，请先完成多机位同步。")
+
+    roots = tuple(config.media_roots or ((config.media_root,) if config.media_root else ()))
+    if not roots:
+        raise ValueError("当前项目没有已登记的素材或录音目录。")
+    missing = [root for root in roots if not root.is_dir()]
+    if missing:
+        raise FileNotFoundError("素材或录音目录不存在: " + "、".join(str(root) for root in missing))
+
+    work = config.output_dir / ".multicam-sync" / "work"
+    media_base_raw = str(report.get("normalized_media_base", "") or "")
+    fcpxml_raw = str(report.get("fcpxml", "") or "")
+    days = [str(day) for day in (report.get("days") or []) if str(day).strip()]
+    sync_task_id = str(report.get("sync_task_id", "") or "")
+    if not work.is_dir() or not media_base_raw or not fcpxml_raw or not days:
+        raise ValueError("缺少既有同步缓存（work / master FCPXML），请重新运行完整多机位同步。")
+    media_base = Path(media_base_raw)
+    fcpxml = Path(fcpxml_raw)
+    if not fcpxml.is_file():
+        raise FileNotFoundError(f"既有同步母版不存在: {fcpxml}")
+
+    update_progress(0, 3)
+    emit(f"正在盘点 {len(roots)} 个目录中的独立 WAV 录音…")
+    media_roles, _camera_labels, _media_role_summary = _sync_media_roles(config)
+    recording_local_paths: dict = {}
+    recording_inventory = discover_recordings(
+        roots,
+        output=config.output_dir,
+        roles=media_roles,
+        check_cancelled=check_cancelled,
+        local_paths=recording_local_paths,
+    )
+    inventory_diagnostics = recording_diagnostics(recording_inventory)
+    candidate_count = len(recording_inventory.get("candidates") or [])
+    update_progress(1, 3)
+
+    report["media_roots"] = [str(root) for root in roots]
+    report["recording_inventory"] = recording_inventory
+    audio_diagnostics = list(inventory_diagnostics)
+
+    if candidate_count == 0:
+        report["diagnostics"] = audio_diagnostics
+        _atomic_json(report_path, report)
+        update_progress(3, 3)
+        emit("已扫描全部已登记目录，未发现可用独立 WAV 录音。")
+        return {
+            "status": "completed",
+            "candidates_found": 0,
+            "placed_count": 0,
+            "unplaced_count": 0,
+        }
+
+    emit(f"已发现 {candidate_count} 条独立 WAV 录音，正在对照已同步视频声波自动对齐…")
+    from .recording_auto_alignment import auto_align_recordings
+
+    prior_alignment = report.get("recording_alignment")
+    resolved_project_id = str(project_id or getattr(config, "project_id", "") or "").strip()
+    sync_context = (workspace_id, resolved_project_id, sync_task_id) if (workspace_id and resolved_project_id and sync_task_id) else None
+    try:
+        alignment, auto_diagnostics = auto_align_recordings(
+            inventory=recording_inventory,
+            local_paths=recording_local_paths,
+            work=work,
+            media_base=media_base,
+            days=days,
+            master=fcpxml,
+            roots=roots,
+            context=sync_context,
+            prior=prior_alignment,
+            check_cancelled=check_cancelled,
+            log=emit,
+        )
+        audio_diagnostics = auto_diagnostics + [
+            diagnostic
+            for diagnostic in inventory_diagnostics
+            if diagnostic.get("code") not in {row.get("code") for row in auto_diagnostics}
+        ]
+    except (OSError, ValueError, KeyError, StopIteration) as error:
+        alignment = None
+        audio_diagnostics = [
+            {
+                "code": "waveform_alignment_unavailable",
+                "message": "原录音波形自动对齐证据不足或解码失败，已保留旧摆位；不宣称完整录音交付。",
+            },
+            *inventory_diagnostics,
+        ]
+        emit("录音自动对齐未完成：" + type(error).__name__)
+
+    update_progress(2, 3)
+    placed_count = 0
+    aligned_files = 0
+    if alignment is not None:
+        report["recording_alignment"] = alignment
+        placed_rows = alignment.get("placements") or []
+        placed_count = len(placed_rows)
+        aligned_files = len({str(p.get("media_id", "")) for p in placed_rows if isinstance(p, dict) and p.get("media_id")})
+        from .nle_delivery.sync_audio_delivery import embed_aligned_recordings_in_deliveries
+
+        capcut = str(report.get("capcut_fcpxml", "") or "")
+        premiere = str(report.get("premiere_xml", "") or "")
+        embedded = embed_aligned_recordings_in_deliveries(
+            fcpxml=fcpxml,
+            capcut_fcpxml=Path(capcut) if capcut else None,
+            premiere_xml=Path(premiere) if premiere else None,
+            alignment=alignment,
+            local_paths=recording_local_paths,
+            inventory=recording_inventory,
+            roots=roots,
+        )
+        report["audio_delivery_embedded"] = embedded
+        if embedded.get("fcpxml"):
+            emit(f"已将 {embedded['placement_count']} 段对齐原 WAV 写入同步交付工程")
+            analysis_path, analysis_reference_mode = _refresh_analysis_reference(
+                report_dir / "synchronized.fcpxml",
+                fcpxml,
+            )
+            report["analysis_fcpxml"] = str(analysis_path)
+            report["analysis_reference_mode"] = analysis_reference_mode
+
+    report["diagnostics"] = audio_diagnostics
+    for diagnostic in audio_diagnostics:
+        emit(diagnostic["message"])
+    check_cancelled()
+    _atomic_json(report_path, report)
+    update_progress(3, 3)
+    emit(f"独立录音对齐完成：发现 {candidate_count} 条，自动对齐 {aligned_files} 条（共 {placed_count} 段上轨）。")
+    return {
+        "status": "completed",
+        "candidates_found": candidate_count,
+        "aligned_files": aligned_files,
+        "placed_count": placed_count,
+        "unplaced_count": max(0, candidate_count - aligned_files),
+    }

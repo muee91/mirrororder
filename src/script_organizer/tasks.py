@@ -7,6 +7,7 @@ from __future__ import annotations
 COMPAT_TASK_TYPES = {
     "prepare_project",
     "multicam_sync",
+    "align_recordings",
     "incremental_analyze",
     "slate_ocr",
     "auto_resolve",
@@ -19,6 +20,7 @@ COMPAT_TASK_TYPES = {
 from contextlib import contextmanager
 import inspect
 import json
+import logging
 import os
 from collections import Counter
 from dataclasses import replace
@@ -42,6 +44,7 @@ from .take_semantic_provider import TakeSemanticProvider
 # Public compatibility symbol. Older tests/tools monkeypatch this name.
 analyze = _default_analyze
 TASK_TYPES = _impl.TASK_TYPES
+_LOG = logging.getLogger(__name__)
 
 
 def _run_analysis(
@@ -100,7 +103,8 @@ class TaskManager(_impl.TaskManager):
                 "resolved": int(summary.get("resolved", 0) or 0),
                 "missing": int(summary.get("missing", 0) or 0),
             }
-        except Exception:
+        except Exception as error:
+            _LOG.warning("refresh_media_bindings skipped for %s: %s", project_id, error)
             return {}
 
     def _post_sync_analysis(self, project_id: str, config, task: dict[str, Any]) -> dict[str, Any]:
@@ -183,10 +187,27 @@ class TaskManager(_impl.TaskManager):
         if not self.workspace_id:
             raise ValueError("音画核对需要当前工作区的 Take")
         settings = load_runtime_settings()
-        vision = VisionProvider(VisionProviderConfig(
-            provider="local", model=settings["local_vision_model"], frame_count=2,
-            timeout_seconds=45, min_confidence=0.82,
-        ))
+        configured = VisionProviderConfig.from_env()
+        vision_cfg = (
+            VisionProviderConfig(
+                provider=configured.provider,
+                base_url=configured.base_url,
+                api_key=configured.api_key,
+                model=configured.model,
+                timeout_seconds=min(45, configured.timeout_seconds),
+                min_confidence=0.82,
+                frame_count=min(2, configured.frame_count),
+            )
+            if configured.enabled
+            else VisionProviderConfig(
+                provider="local",
+                model=settings["local_vision_model"],
+                frame_count=2,
+                timeout_seconds=45,
+                min_confidence=0.82,
+            )
+        )
+        vision = VisionProvider(vision_cfg)
         task_id = task["task_id"]
         with self._resource(config, task, "vision", "resolve", "音画核对"):
             automation = _impl.resolve_project(
@@ -360,7 +381,12 @@ class TaskManager(_impl.TaskManager):
         targets = task.get("targets", {})
         group_ids = self._affected_group_ids(config, {"group_ids": targets.get("group_ids", [])})
         settings = load_runtime_settings()
-        provider = TakeSemanticProvider(VisionProviderConfig(provider="local", model=settings["local_vision_model"]))
+        configured = VisionProviderConfig.from_env()
+        provider = TakeSemanticProvider(
+            configured
+            if configured.enabled
+            else VisionProviderConfig(provider="local", model=settings["local_vision_model"])
+        )
         result = self._perception_best_effort(config, task, mode="semantic", group_ids=group_ids or None,
                                              semantic_provider=provider, publish_visual_checkpoints=True)
         if result.get("status") != "completed":
@@ -617,6 +643,20 @@ class TaskManager(_impl.TaskManager):
                     result["analysis"] = self._post_sync_analysis(project_id, config, task)
                     self._queue_post_sync_analysis(project_id, config, task)
                     self._queue_slate_ocr(project_id, config)
+            elif task_type == "align_recordings":
+                with self._resource(config, task, "sync", "sync", "独立录音对齐"):
+                    result = _impl.run_recording_alignment_only(
+                        config,
+                        self._task_message_reporter(config, task_id),
+                        progress=lambda done, total: self._update(
+                            config,
+                            task_id,
+                            progress={"done": done, "total": total},
+                        ),
+                        cancel_requested=lambda: self._cancel_requested(config, task_id),
+                        workspace_id=self.workspace_id,
+                        project_id=project_id,
+                    )
             elif task_type == "incremental_analyze":
                 affected = set(str(value) for value in task.get("affected_group_ids", []) if value)
                 cross_check = task.get("targets", {}).get("visual_cross_check") is True
@@ -717,13 +757,15 @@ class TaskManager(_impl.TaskManager):
                     )
             elif task_type == "evidence_extract" and task.get("targets", {}).get("local_visual") is True:
                 result = self._index_local_visual_evidence(config, task)
-            else:
+            elif task_type == "evidence_extract":
                 self._update(config, task_id, stage="evidence")
                 result = self._extract_evidence(config, task)
                 group_ids = [str(value) for value in task.get("targets", {}).get("group_ids", []) if str(value)]
                 if group_ids:
                     result["perception"] = self._perception_best_effort(config, task, mode="semantic", group_ids=group_ids)
                     result["identity"] = self._identity_after_analysis(config, task, group_ids=group_ids, explicit=True)
+            else:
+                raise ValueError(f"不支持的任务类型: {task_type}")
 
             if task_type in {"multicam_sync", "prepare_project"} and config.is_media_directory:
                 from .sync_timeline_runtime import cache_previous_sync_timeline
@@ -732,7 +774,17 @@ class TaskManager(_impl.TaskManager):
                     **task, "status": "completed", "stage": "completed", "message": "任务完成",
                 }])
             self._persist_project_summary(project_id, config, task_type, result)
-            self._update(config, task_id, status="completed", stage="completed", result=result, message="任务完成")
+            completion_message = "任务完成"
+            if task_type == "align_recordings" and isinstance(result, dict):
+                found = int(result.get("candidates_found", 0) or 0)
+                aligned_files = int(result.get("aligned_files", result.get("placed_count", 0)) or 0)
+                placed = int(result.get("placed_count", 0) or 0)
+                completion_message = (
+                    f"独立录音对齐完成：发现 {found} 条，自动对齐 {aligned_files} 条（共 {placed} 段上轨）。"
+                    if found
+                    else "已扫描全部已登记目录，未发现可用独立 WAV 录音。"
+                )
+            self._update(config, task_id, status="completed", stage="completed", result=result, message=completion_message)
         except ResourceCancelled as error:
             message = str(error).strip() or "任务已取消"
             self._update(config, task_id, status="cancelled", stage="cancelled", message=message)

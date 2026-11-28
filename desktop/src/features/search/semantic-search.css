@@ -8,7 +8,7 @@
   padding: 0 9px;
   color: var(--mo-text-secondary);
   background: var(--mo-surface-control);
-  font-size: 11px;
+  font-size: 12px;
 }
 .project-search-trigger:hover {
   border-color: var(--mo-border-strong);
@@ -18,11 +18,11 @@
 .project-search-trigger kbd {
   border: 1px solid var(--mo-border-default);
   border-radius: 3px;
-  padding: 1px 4px;
+  padding: 1px 5px;
   color: var(--mo-text-muted);
   background: var(--mo-surface-app);
   font-family: var(--mo-font-mono);
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 550;
 }
 
@@ -145,20 +145,20 @@
 .semantic-result-source {
   border: 1px solid var(--mo-border-subtle);
   border-radius: var(--mo-radius-control, 4px);
-  padding: 2px 5px;
+  padding: 2px 6px;
   color: var(--mo-text-secondary);
   background: var(--mo-surface-app);
-  font-size: 10px;
+  font-size: 11px;
   text-align: center;
 }
 .semantic-result-main { display: grid; min-width: 0; gap: 3px; }
-.semantic-result-main strong { color: var(--mo-text-primary); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.semantic-result-main small { color: var(--mo-text-secondary); font-size: 11px; line-height: 1.45; white-space: normal; }
+.semantic-result-main strong { color: var(--mo-text-primary); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.semantic-result-main small { color: var(--mo-text-secondary); font-size: 12px; line-height: 1.45; white-space: normal; }
 .semantic-result-time {
   color: var(--mo-text-muted);
   font-family: var(--mo-font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 10px;
+  font-size: 11px;
   text-align: right;
 }
 

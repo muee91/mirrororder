@@ -326,6 +326,19 @@ export class DesktopClient {
       }),
     });
   }
+  alignRecordings(projectId: string): Promise<ProjectTask> {
+    const value = projectId.trim();
+    if (!value) throw new HostConnectionError("独立录音对齐需要 project_id");
+    return requestJson(this.baseUrl, `${projectPath(value)}/tasks`, {
+      method: "POST",
+      body: JSON.stringify({
+        type: "align_recordings",
+        targets: {},
+        actor: "desktop-v2",
+        idempotency_key: `desktop-v2:align_recordings:${value}:${Date.now()}`,
+      }),
+    });
+  }
   prepareProject(projectId: string): Promise<ProjectTask> {
     return requestJson(this.baseUrl, `${projectPath(projectId)}/tasks`, { method: "POST", body: JSON.stringify({ type: "prepare_project", targets: {}, actor: "desktop-v2", idempotency_key: `desktop-v2:prepare:${projectId}` }) });
   }

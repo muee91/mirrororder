@@ -794,9 +794,7 @@ html[data-mirrororder-theme] button.mo-toolbar-button {
 .material-take-facts,
 .material-repair-banner,
 .media-role-inspector,
-.media-library-layout,
-.identity-grid > *,
-.identity-toolbar { border-color: var(--mo-border-subtle); border-radius: var(--mo-radius-pane); background: var(--mo-surface-pane); box-shadow: var(--mo-shadow-panel); }
+.media-library-layout { border-color: var(--mo-border-subtle); border-radius: var(--mo-radius-pane); background: var(--mo-surface-pane); box-shadow: var(--mo-shadow-panel); }
 .material-take-facts { margin: var(--mo-space-2) 0 0; padding: var(--mo-space-2); }
 .media-library-workbench,
 .phase3-workbench:has(.identity-grid) { background: var(--mo-surface-app) !important; }
@@ -807,9 +805,6 @@ html[data-mirrororder-theme] button.mo-toolbar-button {
 .media-library-row { border-bottom-color: var(--mo-border-subtle); }
 .media-library-row.is-selected { background: var(--mo-accent-soft); box-shadow: inset 3px 0 0 var(--mo-accent); }
 .media-role-inspector { margin: 0; padding: 16px; }
-.identity-toolbar { margin: 10px 14px 0; }
-.identity-grid { margin: var(--mo-space-2); gap: var(--mo-space-2); }
-.identity-grid > * { padding: var(--mo-space-2); }
 
 input[type="checkbox"],
 input[type="radio"] {
@@ -885,16 +880,23 @@ input[type="radio"] {
 .review-final-state { border-radius: 8px; background: var(--mo-surface-selected); }
 
 /* System surfaces: settings and status should feel like the same product. */
-.main-stage > .settings-status-workbench,
-.main-stage > .status-center-workbench,
+.main-stage > .settings-status-workbench { padding: 0; overflow: hidden; background: var(--mo-surface-app); }
 .main-stage > .team-web-workbench { padding: 26px 28px 42px; background: var(--mo-surface-app); }
+.main-stage > .status-center-workbench { padding: 20px 28px 0; overflow: hidden; background: var(--mo-surface-app); }
 .main-stage > .settings-status-workbench .production-heading,
 .main-stage > .status-center-workbench .production-heading {
   position: static;
   top: auto;
   z-index: auto;
-  margin: 0 auto 16px;
-  padding: 0 0 16px;
+  margin: 0 0 14px;
+  padding: 0 0 14px;
+  border-bottom: 1px solid var(--mo-border-subtle);
+  background: transparent;
+}
+.main-stage > .status-center-workbench > .status-center-heading {
+  min-height: 52px;
+  margin: 0;
+  padding: 0 0 14px;
   border-bottom: 1px solid var(--mo-border-subtle);
   background: transparent;
 }
@@ -916,11 +918,10 @@ input[type="radio"] {
 .runtime-status-grid article,
 .assistant-model-role,
 .collaboration-user { border-color: var(--mo-border-subtle); border-radius: 11px; background: var(--mo-surface-raised); }
-.status-center-heading { min-height: 68px; padding-inline: 22px; border-bottom-color: var(--mo-border-subtle); background: var(--mo-surface-pane); }
-.status-center-summary { gap: 7px; margin: 0; }
+.status-center-summary { gap: 8px; margin: 0; padding: 14px 0; }
 .status-center-summary span,
 .status-center-summary button { min-height: 34px; border-color: var(--mo-border-subtle); border-radius: 10px; background: var(--mo-surface-pane); }
-.status-center-sections { gap: var(--mo-space-2); padding: 0 var(--mo-space-3) var(--mo-space-3); }
+.status-center-sections { gap: var(--mo-space-2); padding: 0 0 28px; }
 .status-center-section { border-color: var(--mo-border-subtle); border-radius: var(--mo-radius-pane); background: var(--mo-surface-pane); box-shadow: var(--mo-shadow-panel); }
 .status-center-section > header { min-height: 46px; border-bottom-color: var(--mo-border-subtle); background: var(--mo-surface-raised); padding-inline: 14px; }
 .status-center-task { border-top-color: var(--mo-border-subtle); padding: 12px 14px; background: transparent; }
@@ -963,9 +964,7 @@ input[type="radio"] {
   .material-take-toolbar,
   .review-primary-canvas,
   .media-library-toolbar,
-  .media-library-layout,
-  .identity-toolbar,
-  .identity-grid { margin-inline: 14px; }
+  .media-library-layout { margin-inline: 14px; }
 }
 
 @media (max-width: 900px) {
@@ -1074,7 +1073,7 @@ html[data-mirrororder-theme] .project-current-card small,
 html[data-mirrororder-theme] .project-recent-list small,
 html[data-mirrororder-theme] .project-nav-section-label,
 html[data-mirrororder-theme] .app-global-context > span { color: var(--mo-text-muted); }
-html[data-mirrororder-theme] button.secondary,
+:where(html[data-mirrororder-theme]) button.secondary,
 html[data-mirrororder-theme] input:not([type="checkbox"]):not([type="radio"]),
 html[data-mirrororder-theme] select,
 html[data-mirrororder-theme] textarea {
@@ -1082,7 +1081,7 @@ html[data-mirrororder-theme] textarea {
   color: var(--mo-text-primary);
   background: var(--mo-surface-control);
 }
-html[data-mirrororder-theme] button.secondary:hover:not(:disabled) { border-color: var(--mo-border-strong); color: var(--mo-text-primary); background: var(--mo-surface-hover); }
+:where(html[data-mirrororder-theme]) button.secondary:hover:not(:disabled) { border-color: var(--mo-border-strong); color: var(--mo-text-primary); background: var(--mo-surface-hover); }
 html[data-mirrororder-theme] .episode-filter button.is-active,
 html[data-mirrororder-theme] .episode-strip button.is-active {
   border-color: color-mix(in srgb, var(--mo-accent) 34%, var(--mo-border-default));
@@ -1301,13 +1300,6 @@ html[data-macos-overlay="true"][data-mirrororder-theme] .mirrororder-redesign-sh
   padding-top: 38px;
 }
 
-html[data-macos-overlay="true"] .professional-project-toolbar,
-html[data-macos-overlay="true"][data-mirrororder-theme] .professional-project-toolbar,
-html[data-macos-overlay="true"] .app-global-topbar,
-html[data-macos-overlay="true"][data-mirrororder-theme] .app-global-topbar {
-  padding-inline-start: 34px;
-}
-
 
 html[data-mirrororder-theme] .project-library-redesign .project-primary-nav .project-library-brand.project-library-brand-button {
   width: 48px;
@@ -1467,7 +1459,39 @@ html[data-mirrororder-theme] .golden-slate-subbar .slate-paper-intake > button.i
   color: var(--mo-text-primary);
   background: var(--mo-surface-hover);
 }
+
+html[data-mirrororder-theme] .app-project-switcher-list > button.secondary[aria-current="true"] {
+  border-color: transparent;
+  background: var(--mo-surface-selected);
+  color: var(--mo-text-primary);
+  font-weight: 600;
+}
+html[data-mirrororder-theme] .app-workspace-recent-item.secondary {
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+  padding: 5px 7px;
+}
+html[data-mirrororder-theme] .app-workspace-recent-item.secondary:hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--mo-surface-hover);
+}
+html[data-mirrororder-theme] .app-workspace-advanced {
+  display: grid;
+  gap: 5px;
+}
+html[data-mirrororder-theme] .app-workspace-advanced > summary {
+  cursor: pointer;
+  user-select: none;
+}
+html[data-mirrororder-theme] .app-workspace-advanced > button.secondary {
+  min-height: 27px;
+  font-size: 11.5px;
+}
+
 html[data-macos-overlay="true"] .professional-project-toolbar,
-html[data-macos-overlay="true"] .app-global-topbar {
-  padding-inline-start: 28px;
+html[data-macos-overlay="true"][data-mirrororder-theme] .professional-project-toolbar,
+html[data-macos-overlay="true"] .app-global-topbar,
+html[data-macos-overlay="true"][data-mirrororder-theme] .mirrororder-redesign-shell .app-global-topbar {
+  padding-inline-start: 34px;
 }

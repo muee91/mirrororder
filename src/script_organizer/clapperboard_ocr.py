@@ -123,6 +123,110 @@ def _clean_frames(frames: object) -> list[tuple[float, bytes]]:
     return cleaned
 
 
+def detect_clap_peak_seconds(
+    video_path: str | Path,
+    *,
+    max_scan_seconds: float = 12.0,
+    sr: int = 16000,
+    timeout_seconds: float = 5.0,
+) -> float | None:
+    """Optional, non-blocking clap-peak detector for clapperboard framing.
+
+    Returns ``None`` whenever no sharp clap impulse is found (e.g. non-slate
+    shoots), when ffmpeg is missing, or when audio decode fails. Never raises.
+    """
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return None
+    source = Path(video_path)
+    if not source.is_file():
+        return None
+    try:
+        completed = subprocess.run(
+            [
+                ffmpeg,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(source),
+                "-t",
+                f"{max(1.0, float(max_scan_seconds)):.2f}",
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                str(sr),
+                "-f",
+                "f32le",
+                "pipe:1",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=max(1.0, float(timeout_seconds)),
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0 or not completed.stdout:
+        return None
+
+    import numpy as np
+
+    samples = np.frombuffer(completed.stdout, dtype="<f4").astype(np.float64, copy=False)
+    if samples.size < int(sr * 0.5):
+        return None
+    hp = samples[1:] - 0.95 * samples[:-1]
+    frame_len = max(1, int(sr * 0.010))
+    hop_len = max(1, int(sr * 0.005))
+    if hp.size < frame_len:
+        return None
+    n_frames = 1 + (hp.size - frame_len) // hop_len
+    frames = np.lib.stride_tricks.sliding_window_view(hp, frame_len)[::hop_len][:n_frames]
+    energies = np.mean(frames ** 2, axis=1)
+    peak_idx = int(np.argmax(energies))
+    peak_energy = float(energies[peak_idx])
+    peak_amp = float(np.max(np.abs(frames[peak_idx])))
+    if peak_amp < 0.12 or peak_energy <= 1e-12:
+        return None
+
+    t_clap = peak_idx * (hop_len / float(sr))
+    if t_clap < 0.20 or t_clap > float(max_scan_seconds) - 0.20:
+        return None
+
+    half_win = int(round(0.50 / (hop_len / float(sr))))
+    lo = max(0, peak_idx - half_win)
+    hi = min(n_frames, peak_idx + half_win + 1)
+    local_med = float(np.median(energies[lo:hi])) + 1e-12
+    if peak_energy / local_med < 18.0:
+        return None
+
+    d_lo = min(n_frames, peak_idx + int(round(0.08 / (hop_len / float(sr)))))
+    d_hi = min(n_frames, peak_idx + int(round(0.20 / (hop_len / float(sr)))))
+    if d_hi > d_lo:
+        decay_med = float(np.median(energies[d_lo:d_hi]))
+        if decay_med > 0.30 * peak_energy:
+            return None
+
+    return round(t_clap, 3)
+
+
+def resolve_clapperboard_sample_times(
+    video_path: str | Path,
+    *,
+    max_frames: int = DEFAULT_MAX_FRAMES,
+) -> tuple[tuple[float, ...], float | None]:
+    t_clap = detect_clap_peak_seconds(video_path)
+    if t_clap is not None:
+        times = (
+            round(max(0.0, t_clap - 0.6), 3),
+            round(max(0.0, t_clap - 0.15), 3),
+            round(t_clap + 0.05, 3),
+        )[: max(1, int(max_frames))]
+        return times, t_clap
+    return DEFAULT_SAMPLE_TIMES[: max(1, int(max_frames))], None
+
+
 def extract_clapperboard_frames(
     video_path: str | Path,
     sample_times: tuple[float, ...] = DEFAULT_SAMPLE_TIMES,
@@ -189,10 +293,12 @@ def extract_clapperboard_proposal(
     if not active.enabled:
         raise ValueError("未启用多模态视觉模型，请先在设置中配置 Gemini / OpenAI 或本地视觉模型")
 
+    clap_peak: float | None = None
     if frames is None:
         if video_path is None:
             raise ValueError("必须提供视频路径或已抽取的画面帧")
-        frames = extract_clapperboard_frames(video_path)
+        sample_times, clap_peak = resolve_clapperboard_sample_times(video_path)
+        frames = extract_clapperboard_frames(video_path, sample_times=sample_times)
     inspected = _clean_frames(frames)
 
     warning = ""
@@ -239,6 +345,7 @@ def extract_clapperboard_proposal(
         "authority": False,
         "detected": detected,
         "clapper_time_seconds": _as_time_seconds(parsed.get("clapper_time_seconds")),
+        "clap_peak_seconds": clap_peak,
         "episode": _as_episode(parsed.get("episode")),
         "scene": _as_text(parsed.get("scene"), 120),
         "shot": _as_text(parsed.get("shot"), 120),
@@ -263,6 +370,8 @@ def extract_clapperboard_proposal(
 
 __all__ = [
     "CONTRACT_VERSION",
+    "detect_clap_peak_seconds",
     "extract_clapperboard_frames",
     "extract_clapperboard_proposal",
+    "resolve_clapperboard_sample_times",
 ]

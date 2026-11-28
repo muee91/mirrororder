@@ -50,7 +50,7 @@ def _discoverable(name: str) -> bool:
 
 def _kind_importable(kind: str) -> bool:
     if kind == "face":
-        return _importable("cv2", ("FaceDetectorYN", "FaceRecognizerSF"))
+        return _importable("cv2", ("FaceDetectorYN", "dnn"))
     if kind == "speaker":
         return _importable(
             "sherpa_onnx",

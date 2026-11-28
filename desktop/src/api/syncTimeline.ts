@@ -55,6 +55,8 @@ export interface MulticamSyncGap {
   end_frame: number;
 }
 
+export type SyncTriageBucket = "locked" | "needs_review" | "unmatched" | "excluded";
+
 export interface SyncRecordingPlacement {
   media_id: string;
   name: string;
@@ -62,6 +64,9 @@ export interface SyncRecordingPlacement {
   source: number;
   frames: number;
   manual_offset_frames?: number;
+  triage?: SyncTriageBucket;
+  reason_label?: string;
+  correlation?: number;
 }
 
 export interface SyncRecordingCandidate {
@@ -73,6 +78,57 @@ export interface SyncRecordingCandidate {
   channels?: number;
   audio_role_hint?: { role?: string; sync_eligible?: boolean };
   clock_hint?: Record<string, string | number>;
+  triage?: SyncTriageBucket;
+  reason?: string;
+  reason_label?: string;
+  correlation?: number;
+}
+
+export interface SyncTriageSummary {
+  locked: number;
+  needs_review: number;
+  unmatched: number;
+  excluded: number;
+}
+
+export interface SyncVideoAnomalyItem {
+  kind: "unknown_camera" | "missing_timecode" | "manual_offset";
+  track_id: string;
+  clip_id: string;
+  name: string;
+  timeline_start: number;
+  delta_frames?: number;
+  reason_label: string;
+}
+
+export interface SyncAnomalies {
+  unknown_camera_clips: SyncVideoAnomalyItem[];
+  missing_timecode_clips: SyncVideoAnomalyItem[];
+  manual_offset_clips: SyncVideoAnomalyItem[];
+  counts: {
+    unknown_camera: number;
+    missing_timecode: number;
+    manual_offset: number;
+    recording_needs_review: number;
+    recording_unmatched: number;
+  };
+}
+
+export interface SyncRecordingSuggestion {
+  contract: "sync_recording_suggestion.v1" | string;
+  authority: false;
+  matched: boolean;
+  media_id: string;
+  suggested_at_frame?: number;
+  matched_camera?: string;
+  correlation?: number;
+  alternate_correlation?: number;
+  margin?: number;
+  confidence?: "high" | "medium" | "low";
+  window_seconds: number;
+  channel: "mix" | number;
+  message?: string;
+  reason?: string;
 }
 
 export interface SyncRecordingSummary {
@@ -147,8 +203,11 @@ export interface MulticamSyncTimeline {
     candidates?: SyncRecordingCandidate[];
     placements: SyncRecordingPlacement[];
     alignment_revision?: number;
+    triage_summary?: SyncTriageSummary;
   } | null;
   recording_summary?: SyncRecordingSummary;
+  /** Basenames of local media roots registered after the last sync scan (e.g. a newly added WAV folder). */
+  unscanned_root_names?: string[];
   clip_count: number;
   duration_seconds: number;
   previous_master?: { timeline: MulticamSyncTimeline; read_at_ms: number } | null;
@@ -156,6 +215,7 @@ export interface MulticamSyncTimeline {
   timebase?: { status: "confirmed" | "unknown"; source: string; numerator?: number; denominator?: number; reason?: string };
   /** Half-open master frame intervals with no video on any camera. */
   review_gaps?: MulticamSyncGap[];
+  anomalies?: SyncAnomalies;
   offset_revision?: number;
   offset_history?: SyncManualOffsetEntry[];
   stale_offset_revision?: number;
@@ -178,6 +238,22 @@ export function syncRecordingStatusLabel(timeline: Pick<MulticamSyncTimeline, "r
   }
 }
 
+export interface SyncDeliveryPreflightCheck {
+  code: string;
+  level: "pass" | "warn" | "block";
+  label: string;
+  message: string;
+}
+
+export interface SyncDeliveryReceiptSummary {
+  delivery_version: string;
+  offset_revision: number;
+  recording_alignment_revision: number;
+  sha256_prefix: string;
+  validation_status: string;
+  generated_at: string;
+}
+
 export interface SyncDeliveryArtifact {
   target: "davinci" | "premiere" | "final-cut" | "jianying";
   label: string;
@@ -190,6 +266,8 @@ export interface SyncDeliveryArtifact {
   /** Device-local absolute path. This is supplied only by the localhost-only route. */
   local_path: string;
   task?: MulticamSyncTaskSummary;
+  receipt?: SyncDeliveryReceiptSummary | null;
+  preflight_checks?: SyncDeliveryPreflightCheck[];
   details?: { version?: string; audio_segments?: number; camera_audio_tracks?: number; delivery_kind?: string; native_multicam?: boolean; conversion_required?: boolean; conversion_instruction?: string; relocation_instruction?: string; diagnostics?: { code: string; message: string }[] };
 }
 
@@ -217,8 +295,10 @@ export interface SyncDeliveryArtifacts {
   sync_version?: string;
   sync_task_id?: string;
   offset_revision?: number;
+  recording_alignment_revision?: number;
   delivery_state?: "current" | "stale" | string;
   stale_reasons?: string[];
+  rebuild_task?: MulticamSyncTaskSummary | null;
   artifacts: SyncDeliveryArtifact[];
 }
 
@@ -329,6 +409,38 @@ export class SyncTimelineClient {
       throw new HostConnectionError(payload?.error || `增强交付包生成失败（${response.status}）`, { status: response.status });
     }
     return await response.json() as SyncEnrichedDeliveryManifest;
+  }
+
+  async suggestRecordingNear(
+    projectId: string,
+    body: { media_id: string; center_frame: number; window_seconds?: number; channel?: "mix" | number },
+  ): Promise<SyncRecordingSuggestion> {
+    const response = await fetchWithTimeout(`${this.baseUrl}${projectPath(projectId)}/sync-recordings/suggest-near`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) {
+      const payload = await response.json().catch(() => null) as { error?: string } | null;
+      throw new HostConnectionError(payload?.error || `局部声波吸附失败（${response.status}）`, { status: response.status });
+    }
+    return await response.json() as SyncRecordingSuggestion;
+  }
+
+  async rebuildStandardDelivery(
+    projectId: string,
+    targets?: Array<"premiere" | "final-cut" | "jianying">,
+  ): Promise<{ contract: string; project_id: string; task: MulticamSyncTaskSummary }> {
+    const response = await fetchWithTimeout(`${this.baseUrl}${projectPath(projectId)}/sync-delivery-rebuild`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify(targets?.length ? { targets } : {}),
+    });
+    if (!response.ok) {
+      const payload = await response.json().catch(() => null) as { error?: string } | null;
+      throw new HostConnectionError(payload?.error || `标准工程重生成提交失败（${response.status}）`, { status: response.status });
+    }
+    return await response.json() as { contract: string; project_id: string; task: MulticamSyncTaskSummary };
   }
 
   async read(projectId: string): Promise<MulticamSyncTimeline> {

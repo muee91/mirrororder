@@ -70,28 +70,53 @@ describe("AssistantModelsPanel unified multimodal setup", () => {
     vi.unstubAllGlobals();
   });
 
-  it("applies DeepSeek to text and vision while retaining embedding and exposes MCP config", async () => {
+  it("applies Gemini multimodal to text and vision while retaining embedding and exposes MCP config", async () => {
     await act(async () => root.render(<AssistantModelsPanel baseUrl={BASE_URL} />));
-    const preset = [...container.querySelectorAll("button")].find((button) => button.textContent?.trim() === "DeepSeek v4.1 (推荐)");
+    const preset = [...container.querySelectorAll("button")].find((button) => button.textContent?.trim() === "Gemini (多模态推荐)");
     expect(preset).toBeDefined();
     await act(async () => preset?.click());
 
     const key = container.querySelector<HTMLInputElement>('.assistant-quick-connect input[type="password"]');
     expect(key).toBeDefined();
-    setInputValue(key!, "deepseek-test-key");
+    setInputValue(key!, "gemini-test-key");
     const apply = [...container.querySelectorAll("button")].find((button) => button.textContent?.trim() === "应用到对话与识图");
     expect(apply).toBeDefined();
     await act(async () => apply?.click());
 
     const request = requests.find((entry) => entry.method === "POST");
     expect(request?.body).toMatchObject({
-      text: { enabled: true, provider: "openai-compatible", base_url: "https://api.deepseek.com/v1", model: "deepseek-v4.1-flash", api_key: "deepseek-test-key" },
-      vision: { enabled: true, provider: "openai-compatible", base_url: "https://api.deepseek.com/v1", model: "deepseek-v4.1-flash", api_key: "deepseek-test-key" },
+      text: { enabled: true, provider: "gemini", base_url: "https://generativelanguage.googleapis.com", model: "gemini-2.5-flash", api_key: "gemini-test-key" },
+      vision: { enabled: true, provider: "gemini", base_url: "https://generativelanguage.googleapis.com", model: "gemini-2.5-flash", api_key: "gemini-test-key" },
       embedding: { enabled: true, provider: "local", base_url: "http://127.0.0.1:11434/v1", model: "bge-m3" },
     });
     expect(container.textContent).toContain("外部 Agent 接入（MCP）");
     expect(container.textContent).toContain('"script_organizer.mcp_server"');
     expect(container.textContent).toContain("复制 MCP 配置");
+  });
+
+  it("applies DeepSeek multimodal preset to text and vision and supports 1-click override reset", async () => {
+    await act(async () => root.render(<AssistantModelsPanel baseUrl={BASE_URL} />));
+    const dsPreset = [...container.querySelectorAll("button")].find((button) => button.textContent?.trim() === "DeepSeek (多模态)");
+    expect(dsPreset).toBeDefined();
+    await act(async () => dsPreset?.click());
+    const apply = [...container.querySelectorAll("button")].find((button) => button.textContent?.trim() === "应用到对话与识图");
+    await act(async () => apply?.click());
+
+    const firstPost = requests.find((entry) => entry.method === "POST");
+    expect(firstPost?.body).toMatchObject({
+      text: { enabled: true, provider: "openai-compatible", base_url: "https://api.deepseek.com/v1", model: "deepseek-v4.1-flash" },
+      vision: { enabled: true, provider: "openai-compatible", base_url: "https://api.deepseek.com/v1", model: "deepseek-v4.1-flash" },
+    });
+
+    const resetBtn = [...container.querySelectorAll("button")].find((button) => button.textContent?.trim() === "清除外部覆盖（恢复自动/本地）");
+    expect(resetBtn).toBeDefined();
+    await act(async () => resetBtn?.click());
+    const lastPost = requests.filter((entry) => entry.method === "POST").at(-1);
+    expect(lastPost?.body).toMatchObject({
+      text: { enabled: false },
+      vision: { enabled: false },
+      embedding: { enabled: false },
+    });
   });
 
   it("labels unconfirmed recordings as alignment work", () => {

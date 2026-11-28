@@ -9,6 +9,7 @@ editors.
 from __future__ import annotations
 
 import csv
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 import subprocess
@@ -20,7 +21,12 @@ import numpy as np
 
 from .media_identity import DeviceMediaStore, media_id_for_path
 from .recording_reference_index import normalize_waveform_samples
-from .recording_waveform_solver import WaveformReference, solve_long_recording, solve_recording_waveform
+from .recording_waveform_solver import (
+    WaveformReference,
+    solve_continuous_roll_gcc_phat,
+    solve_long_recording,
+    solve_recording_waveform,
+)
 from .timebase import fcpxml_project_timebase
 
 SR = 16000
@@ -94,6 +100,56 @@ def _compressed_translation(
     if max(offsets) - min(offsets) > Fraction(1, SR):
         return None, "crosses_deleted_common_gap"
     return offsets[0], ""
+
+
+def _compressed_active_spans(
+    *,
+    rows: list[dict[str, str]],
+    raw: dict[str, dict[str, str]],
+    zero: Fraction,
+    physical_zero: Fraction,
+    physical_start: Fraction,
+    physical_end: Fraction,
+) -> list[tuple[Fraction, Fraction, Fraction]]:
+    """Project a continuous physical WAV onto contiguous active-camera islands.
+
+    When a continuous lavalier/field WAV spans multiple camera takes separated by
+    deleted common pause gaps, return one ``(seg_phys_start, seg_phys_end, delta)``
+    span per contiguous compression island so the original unmodified WAV can be
+    referenced via exact ``source`` + ``frames`` sub-clips.
+    """
+    islands: list[tuple[Fraction, list[tuple[Fraction, Fraction]]]] = []
+    for camera_row in rows:
+        phys = Fraction(raw[camera_row["id"]]["pos"]) - physical_zero
+        dur = Fraction(camera_row["dur"])
+        seg_lo = max(phys, physical_start)
+        seg_hi = min(phys + dur, physical_end)
+        if seg_hi <= seg_lo:
+            continue
+        delta = (Fraction(camera_row["pos"]) - zero) - phys
+        matched = None
+        for idx, (island_delta, _spans) in enumerate(islands):
+            if abs(island_delta - delta) <= Fraction(1, SR):
+                matched = idx
+                break
+        if matched is None:
+            islands.append((delta, [(seg_lo, seg_hi)]))
+        else:
+            islands[matched][1].append((seg_lo, seg_hi))
+
+    projected: list[tuple[Fraction, Fraction, Fraction]] = []
+    for delta, spans in islands:
+        spans.sort(key=lambda pair: pair[0])
+        merged: list[list[Fraction]] = []
+        for lo, hi in spans:
+            if not merged or lo > merged[-1][1] + Fraction(1, 2):
+                merged.append([lo, hi])
+            else:
+                merged[-1][1] = max(merged[-1][1], hi)
+        for lo, hi in merged:
+            projected.append((lo, hi, delta))
+    projected.sort(key=lambda item: item[0])
+    return projected
 
 
 def _solve_short_recording_candidates(
@@ -245,6 +301,8 @@ def auto_align_recordings(
     master_offset_frames = 0
     virtual_offset_s = Fraction(0)
 
+    pending_ref_entries: list[dict] = []
+    missing_clock_paths: list[tuple[str, Path]] = []
     for day in days:
         rows = _read_position_table(work / f"positions_{day}_compressed.tsv")
         raw = {r["id"]: r for r in _read_position_table(work / f"positions_{day}.tsv")}
@@ -278,15 +336,13 @@ def auto_align_recordings(
             if not cache.is_file() or cache.stat().st_size < 4 * SR * 4:
                 continue
             if identity not in clocks:
-                offset = _audio_start(path, check_cancelled)
-                clocks[identity] = [offset.numerator, offset.denominator]
-            start = (virtual_offset_s + Fraction(raw[row["id"]]["pos"]) - physical_zero + Fraction(*clocks[identity])) * SR
-            reference_rows.append(
+                missing_clock_paths.append((identity, path))
+            pending_ref_entries.append(
                 dict(
                     media_id=identity,
                     camera=row["cam"],
                     cache_path=cache,
-                    timeline_start_samples=round(start),
+                    base_seconds=virtual_offset_s + Fraction(raw[row["id"]]["pos"]) - physical_zero,
                 )
             )
 
@@ -307,6 +363,43 @@ def auto_align_recordings(
         master_offset_frames += day_master_frames
         virtual_offset_s += physical_end + _DAY_GUARD_SECONDS
 
+    if missing_clock_paths:
+        total_probes = len(missing_clock_paths)
+        log(f"正在校验参考视频音轨时钟 0/{total_probes}…")
+        probed = 0
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = {
+                pool.submit(_audio_start, path, check_cancelled): identity
+                for identity, path in missing_clock_paths
+            }
+            for future in as_completed(futures):
+                check_cancelled()
+                if over_budget():
+                    for pending_future in futures:
+                        pending_future.cancel()
+                    _atomic_json(clocks_path, clocks)
+                    return pending("reference_probe_budget_incomplete")
+                identity = futures[future]
+                offset = future.result()
+                clocks[identity] = [offset.numerator, offset.denominator]
+                probed += 1
+                if probed % 100 == 0 or probed == total_probes:
+                    log(f"正在校验参考视频音轨时钟 {probed}/{total_probes}…")
+                if probed % 400 == 0:
+                    _atomic_json(clocks_path, clocks)
+
+    for entry in pending_ref_entries:
+        identity = entry["media_id"]
+        start = (entry["base_seconds"] + Fraction(*clocks[identity])) * SR
+        reference_rows.append(
+            dict(
+                media_id=identity,
+                camera=entry["camera"],
+                cache_path=entry["cache_path"],
+                timeline_start_samples=round(start),
+            )
+        )
+
     _atomic_json(clocks_path, clocks)
     if len({r["camera"] for r in reference_rows}) < 2:
         return pending("insufficient_independent_references")
@@ -314,10 +407,12 @@ def auto_align_recordings(
     total_master_frames = master_offset_frames
     placements, evidence, unresolved = [], [], []
     total_candidates = len(inventory["candidates"])
+    feature_memory_cache: dict[str, np.ndarray] = {}
 
     for number, row in enumerate(inventory["candidates"], 1):
         check_cancelled()
-        log(f"原录音波形核对 {number}/{total_candidates}")
+        aligned_files = len({p["media_id"] for p in placements})
+        log(f"原录音波形核对 {number}/{total_candidates}（已对齐 {aligned_files} 条 / {len(placements)} 段）")
         identity = row["media_id"]
         path = local_paths.get(identity)
         duration_s = Fraction(row.get("sample_count", 0), row.get("sample_rate", 1))
@@ -344,6 +439,8 @@ def auto_align_recordings(
         window_seconds = 8 if duration_s >= 40 else 4
         starts = [i * (measurement_count - window_seconds * SR) // 4 for i in range(5)]
 
+        last_measured: dict = {"windows": [], "refs": []}
+
         def measure(window_starts):
             if duration_s < 20:
                 data = _process(
@@ -361,9 +458,13 @@ def auto_align_recordings(
                 candidates = build_recording_reference_candidates(
                     reference_rows, windows, work / "recording-fingerprints",
                     sample_rate=SR, check_cancelled=check_cancelled,
+                    memory_cache=feature_memory_cache,
                 )
                 if not candidates.complete:
                     return {"status": "unresolved", "reason": candidates.reason}
+                last_measured["windows"] = windows
+                last_measured["refs"] = candidates.references
+                last_measured["count"] = original.size
                 res = _solve_short_recording_candidates(
                     original, candidates.references, reference_rows, day_layouts, SR
                 )
@@ -391,9 +492,13 @@ def auto_align_recordings(
             candidates = build_recording_reference_candidates(
                 reference_rows, windows, work / "recording-fingerprints",
                 sample_rate=SR, check_cancelled=check_cancelled,
+                memory_cache=feature_memory_cache,
             )
             if not candidates.complete:
                 return {"status": "unresolved", "reason": candidates.reason}
+            last_measured["windows"] = windows
+            last_measured["refs"] = candidates.references
+            last_measured["count"] = measurement_count
             res = solve_long_recording(
                 windows, measurement_count, candidates.references, SR, check_cancelled=check_cancelled
             )
@@ -407,17 +512,61 @@ def auto_align_recordings(
             shifted = [start + (SR if 0 < i < 4 else 0) for i, start in enumerate(starts)]
             result = measure(shifted)
             result["anchor_retry"] = "interior_plus_1_second"
+        if result["status"] != "aligned" and last_measured["windows"]:
+            # Real-set continuous lavalier rolls often have head/tail pre-roll and
+            # between-take camera pauses; run speech-band GCC-PHAT consensus after
+            # the strict exact-anchor solver cannot lock all 5 fixed points.
+            gcc_windows = list(last_measured["windows"])
+            gcc_refs = list(last_measured["refs"])
+            if duration_s >= 180 and len(gcc_windows) < 9:
+                extra_starts = [
+                    (starts[i] + starts[i + 1]) // 2
+                    for i in range(len(starts) - 1)
+                ]
+                for source_start in extra_starts:
+                    check_cancelled()
+                    if over_budget():
+                        break
+                    data = _process(
+                        [
+                            "ffmpeg", "-nostdin", "-v", "error", "-ss", str(float(Fraction(source_start, SR))),
+                            "-i", str(path), "-map", "0:a:0", "-t", str(window_seconds),
+                            "-ac", "1", "-ar", str(SR), "-f", "f32le", "pipe:1",
+                        ],
+                        check_cancelled,
+                    )
+                    samples = _normalized(np.frombuffer(data, dtype="<f4"))
+                    if len(samples) == window_seconds * SR:
+                        gcc_windows.append((source_start, samples))
+                extra_candidates = build_recording_reference_candidates(
+                    reference_rows, gcc_windows[:9], work / "recording-fingerprints",
+                    sample_rate=SR, check_cancelled=check_cancelled,
+                    memory_cache=feature_memory_cache,
+                )
+                if extra_candidates.complete:
+                    gcc_refs = extra_candidates.references
+            gcc_res = solve_continuous_roll_gcc_phat(
+                gcc_windows[:9], int(last_measured.get("count") or measurement_count),
+                gcc_refs, SR, check_cancelled=check_cancelled,
+            )
+            if gcc_res["status"] == "aligned":
+                result = gcc_res
         if result["status"] != "aligned":
             unresolved.append(identity)
             evidence.append({"media_id": identity, "status": "unresolved", "reason": result["reason"]})
             continue
 
         virtual_start = Fraction(*result["timeline_start_seconds"])
+        is_continuous_roll = result.get("scope") == "continuous_roll_gcc_phat"
         matched_layout = next(
             (
                 item
                 for item in day_layouts
-                if item["virtual_start_s"] - Fraction(1, 2) <= virtual_start < item["virtual_end_s"]
+                if (
+                    item["virtual_start_s"] - duration_s <= virtual_start < item["virtual_end_s"]
+                    if is_continuous_roll
+                    else item["virtual_start_s"] - Fraction(1, 2) <= virtual_start < item["virtual_end_s"]
+                )
             ),
             None,
         )
@@ -427,12 +576,71 @@ def auto_align_recordings(
             continue
 
         physical_start = virtual_start - matched_layout["virtual_start_s"]
-        if physical_start < -Fraction(1, 2) or physical_start + duration_s > matched_layout["physical_end"] + Fraction(1, 2):
+        if not is_continuous_roll and (
+            physical_start < -Fraction(1, 2) or physical_start + duration_s > matched_layout["physical_end"] + Fraction(1, 2)
+        ):
             unresolved.append(identity)
             evidence.append({"media_id": identity, "status": "unresolved", "reason": "original_range_outside_master"})
             continue
         clamped_start = max(Fraction(0), physical_start)
         clamped_end = min(physical_start + duration_s, matched_layout["physical_end"])
+        if clamped_end <= clamped_start:
+            unresolved.append(identity)
+            evidence.append({"media_id": identity, "status": "unresolved", "reason": "original_range_outside_master"})
+            continue
+
+        day_base_frame = matched_layout["master_offset_frames"]
+        day_end_frame = day_base_frame + matched_layout["master_span_frames"]
+        total_wav_frames_exact = Fraction(row["sample_count"], row["sample_rate"]) * rate
+        total_wav_frames = total_wav_frames_exact.numerator // total_wav_frames_exact.denominator
+
+        if is_continuous_roll:
+            spans = _compressed_active_spans(
+                rows=matched_layout["rows"],
+                raw=matched_layout["raw"],
+                zero=matched_layout["zero"],
+                physical_zero=matched_layout["physical_zero"],
+                physical_start=clamped_start,
+                physical_end=clamped_end,
+            )
+            added_segments = 0
+            for seg_lo, seg_hi, seg_delta in spans:
+                at_exact = Fraction(day_base_frame) + (seg_lo + seg_delta) * rate
+                at = max(day_base_frame, round(at_exact))
+                source_frame = max(0, round((seg_lo - physical_start) * rate))
+                seg_frames_exact = (seg_hi - seg_lo) * rate
+                frames = seg_frames_exact.numerator // seg_frames_exact.denominator
+                frames = min(frames, total_wav_frames - source_frame, day_end_frame - at)
+                if at < 0 or source_frame < 0 or frames < max(1, int(rate)) or at + frames > total_master_frames:
+                    continue
+                placements.append(
+                    dict(
+                        media_id=identity,
+                        name=path.name,
+                        track="原录音_1",
+                        at=at,
+                        source=source_frame,
+                        frames=frames,
+                        source_kind="original",
+                        timing_basis="original_unretimed",
+                        source_rate_ratio=[1, 1],
+                    )
+                )
+                added_segments += 1
+            if not added_segments:
+                unresolved.append(identity)
+                evidence.append({"media_id": identity, "status": "unresolved", "reason": "outside_active_camera_coverage"})
+                continue
+            evidence.append(
+                dict(
+                    media_id=identity,
+                    day=matched_layout["day"],
+                    segment_count=added_segments,
+                    waveform=result,
+                )
+            )
+            continue
+
         delta, gap_reason = _compressed_translation(
             rows=matched_layout["rows"],
             raw=matched_layout["raw"],
@@ -446,12 +654,9 @@ def auto_align_recordings(
             evidence.append({"media_id": identity, "status": "unresolved", "reason": gap_reason})
             continue
 
-        day_base_frame = matched_layout["master_offset_frames"]
-        day_end_frame = day_base_frame + matched_layout["master_span_frames"]
         at_exact = Fraction(day_base_frame) + (clamped_start + delta) * rate
         at = max(day_base_frame, round(at_exact))
-        duration_frames_exact = Fraction(row["sample_count"], row["sample_rate"]) * rate
-        frames = duration_frames_exact.numerator // duration_frames_exact.denominator
+        frames = total_wav_frames
         if at + frames > day_end_frame:
             frames = day_end_frame - at
         if at < 0 or frames <= 0 or at + frames > total_master_frames:

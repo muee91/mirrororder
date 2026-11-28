@@ -29,7 +29,7 @@ from .auto_resolver import resolve_project
 from .config import ProjectConfig
 from .media_identity import DeviceMediaStore
 from .models import Clip
-from .multicam_sync_engine import run_multicam_sync
+from .multicam_sync_engine import run_multicam_sync, run_recording_alignment_only
 from .resource_scheduler import ResourceCancelled
 from .transcript import TranscriptStore
 
@@ -38,6 +38,7 @@ TASK_TYPES = {
     "prepare_project",
     "scene_interval_prepare",
     "multicam_sync",
+    "align_recordings",
     "incremental_analyze",
     "slate_ocr",
     "auto_resolve",
@@ -380,6 +381,18 @@ class TaskManager:
                 )
                 if result.get("status") == "completed":
                     result["analysis"] = self._post_sync_analysis(project_id, config, task)
+            elif task["type"] == "align_recordings":
+                self._update(config, task_id, stage="sync", message="正在盘点并对齐独立录音")
+                result = run_recording_alignment_only(
+                    config,
+                    self._task_message_reporter(config, task_id),
+                    progress=lambda done, total: self._update(
+                        config, task_id, progress={"done": done, "total": total}
+                    ),
+                    cancel_requested=lambda: self._cancel_requested(config, task_id),
+                    workspace_id=self.workspace_id,
+                    project_id=project_id,
+                )
             elif task["type"] == "incremental_analyze":
                 self._update(config, task_id, stage="analysis")
                 affected = set(str(value) for value in task.get("affected_group_ids", []) if value)
@@ -416,9 +429,11 @@ class TaskManager:
                 elif result.get("transcribed"):
                     result["analysis_deferred"] = True
                     result["analysis_deferred_reason"] = "当前设备没有可用项目源/同步产物；转写缓存已写入，可由Host后续分析"
-            else:
+            elif task["type"] == "evidence_extract":
                 self._update(config, task_id, stage="evidence")
                 result = self._extract_evidence(config, task)
+            else:
+                raise ValueError(f"不支持的任务类型: {task['type']}")
             self._update(config, task_id, status="completed", stage="completed", result=result, message="任务完成")
         except ResourceCancelled as error:
             self._update(

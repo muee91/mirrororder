@@ -99,21 +99,23 @@ def _clip_for_member(member: dict[str, Any], media_path: str) -> Clip:
 
 
 class FaceEmbeddingProvider:
-    """YuNet + SFace local embedding provider using OpenCV DNN."""
+    """SCRFD-10G / YuNet + WebFace600K R50 (with Flip-TTA) local embedding provider."""
 
     def __init__(self) -> None:
         models = IdentityRuntime.ensure_models("face")
         import cv2 as cv
         import numpy as np
 
+        from .face_video_engine import AdaFaceEmbedder, create_face_detector
+
         self.cv = cv
         self.np = np
-        self.detector = cv.FaceDetectorYN.create(
-            str(models[FACE_DETECTOR.filename]), "", (320, 320), 0.80, 0.30, 5000
-        )
-        self.recognizer = cv.FaceRecognizerSF.create(str(models[FACE_RECOGNIZER.filename]), "")
+        self.detector = create_face_detector(models[FACE_DETECTOR.filename], score_threshold=0.56)
+        self.embedder = AdaFaceEmbedder(models[FACE_RECOGNIZER.filename])
 
     def extract(self, frames: list[Path]) -> list[dict[str, Any]]:
+        from .face_video_engine import align_face_112
+
         result: list[dict[str, Any]] = []
         for frame_path in frames:
             image = self.cv.imread(str(frame_path))
@@ -128,14 +130,14 @@ class FaceEmbeddingProvider:
                 confidence = float(face[-1])
                 if confidence < 0.80 or min(float(face[2]), float(face[3])) < 36:
                     continue
+                landmarks = [float(value) for value in face[4:14]]
+                aligned = align_face_112(image, landmarks)
+                if aligned is None:
+                    continue
                 try:
-                    # OpenCV's Python example passes the complete YuNet result
-                    # row to alignCrop, including the detector score column.
-                    aligned = self.recognizer.alignCrop(image, face)
-                    embedding = self.recognizer.feature(aligned).flatten().astype(self.np.float32)
+                    vector, qnorm = self.embedder.embed(aligned)
                 except Exception:
                     continue
-                vector = _normalize(embedding.tolist())
                 if not vector:
                     continue
                 result.append(
@@ -148,7 +150,8 @@ class FaceEmbeddingProvider:
                             "frame_path": str(frame_path),
                             "face_index": face_index,
                             "bbox": [float(value) for value in face[:4]],
-                            "landmarks": [float(value) for value in face[4:14]],
+                            "landmarks": landmarks,
+                            "quality_norm": qnorm,
                             "model": FACE_RECOGNIZER.name,
                         },
                     }
@@ -562,12 +565,18 @@ class IdentityIndexer:
         groups = self._groups(index)
         requested = {str(value) for value in (group_ids or []) if str(value)}
         force = bool(requested)
-        ordered = [
+        scoped_groups = [
             group
             for group in groups.values()
-            if (not requested or str(group.get("group_id", "")) in requested)
-            and (force or not self._already_indexed(kind, str(group.get("group_id", ""))))
+            if not requested or str(group.get("group_id", "")) in requested
         ]
+        ordered = [
+            group
+            for group in scoped_groups
+            if force or not self._already_indexed(kind, str(group.get("group_id", "")))
+        ]
+        already_done = max(0, len(scoped_groups) - len(ordered))
+        total_scope = len(scoped_groups)
         ordered.sort(
             key=lambda row: (float(row.get("start", 0) or 0), str(row.get("group_id", "")))
         )
@@ -589,6 +598,8 @@ class IdentityIndexer:
         processed = 0
         observations = 0
         failed = 0
+        if progress and already_done > 0:
+            progress(already_done, total_scope, "断点续跑")
         for group in ordered:
             if cancelled and cancelled():
                 return {
@@ -607,7 +618,7 @@ class IdentityIndexer:
             except Exception:
                 failed += 1
             if progress:
-                progress(processed + failed, len(ordered), group_id)
+                progress(already_done + processed + failed, total_scope, group_id)
         return {
             "status": "completed",
             "kind": kind,

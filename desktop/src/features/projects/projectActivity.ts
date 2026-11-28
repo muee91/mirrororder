@@ -3,9 +3,10 @@ import type { ProjectSummary } from "../../api/host";
 import {
   currentTaskStates,
   isTaskActive,
+  isTaskSuperseded,
   taskAttemptTimestamp,
 } from "../../api/taskSemantics";
-import { ProjectTaskClient, type ProjectTaskRecord } from "../../api/tasks";
+import { DeviceTaskClient, ProjectTaskClient, type ProjectTaskRecord } from "../../api/tasks";
 
 export type ProjectActivityState = "idle" | "active";
 
@@ -16,12 +17,63 @@ export interface ProjectActivitySummary {
   message: string;
   done: number | null;
   total: number | null;
+  activeCount?: number;
+  attentionCount?: number;
 }
 
-const EMPTY_ACTIVITY: ProjectActivitySummary = { state: "idle", label: "", stage: "", message: "", done: null, total: null };
+export interface StatusBadgeSummary {
+  runningCount: number;
+  attentionCount: number;
+}
+
+const EMPTY_ACTIVITY: ProjectActivitySummary = {
+  state: "idle",
+  label: "",
+  stage: "",
+  message: "",
+  done: null,
+  total: null,
+  activeCount: 0,
+  attentionCount: 0,
+};
+const EMPTY_STATUS_SUMMARY: StatusBadgeSummary = { runningCount: 0, attentionCount: 0 };
 const ACTIVE_POLL_MS = 2000;
 const IDLE_FULL_POLL_MS = 15000;
 const ACTIVE_TICKS_BEFORE_FULL_REFRESH = 5;
+const DISMISSED_TASK_IDS_KEY = "mirrororder.status.dismissed-task-ids.v1";
+export const STATUS_TASKS_CHANGED_EVENT = "mirrororder:status-tasks-changed";
+
+function loadDismissedTaskIds(): Set<string> {
+  try {
+    const raw = globalThis.localStorage?.getItem(DISMISSED_TASK_IDS_KEY);
+    if (!raw) return new Set();
+    const values = JSON.parse(raw);
+    if (!Array.isArray(values)) return new Set();
+    return new Set(values.filter((v): v is string => typeof v === "string" && Boolean(v.trim())));
+  } catch {
+    return new Set();
+  }
+}
+
+function needsTaskAttention(task: ProjectTaskRecord): boolean {
+  if (isTaskSuperseded(task)) return false;
+  if (task.status === "cancelled" || task.status === "completed") return false;
+  return task.status === "failed" || task.status === "interrupted" || Boolean(task.error);
+}
+
+function summarizeTaskBadgeCounts(tasks: ProjectTaskRecord[], dismissed: Set<string>): StatusBadgeSummary {
+  const current = currentTaskStates(tasks);
+  let runningCount = 0;
+  let attentionCount = 0;
+  for (const task of current) {
+    if (isTaskActive(task)) {
+      runningCount += 1;
+    } else if (!dismissed.has(task.task_id) && needsTaskAttention(task)) {
+      attentionCount += 1;
+    }
+  }
+  return { runningCount, attentionCount };
+}
 const GENERIC_ACTIVE_STAGES = new Set([
   "queued",
   "starting",
@@ -64,6 +116,7 @@ function taskTypeLabel(task: ProjectTaskRecord): string {
     media_inventory_scan: "素材扫描",
     waveform_build: "波形生成",
     multicam_sync: "多机位同步",
+    align_recordings: "独立录音对齐",
     incremental_analyze: "素材分析",
     auto_resolve: "剧本归集",
     transcribe: "转写",
@@ -98,6 +151,8 @@ export function summarizeProjectActivity(tasks: ProjectTaskRecord[]): ProjectAct
   // Current project chrome must never hide a real queued/running attempt merely
   // because a newer settled attempt exists in the same user-facing task family.
   const current = currentTaskStates(tasks).sort((left, right) => taskAttemptTimestamp(right) - taskAttemptTimestamp(left));
+  const dismissed = loadDismissedTaskIds();
+  const counts = summarizeTaskBadgeCounts(tasks, dismissed);
   const activeTask = current.find(isTaskActive);
   if (activeTask) {
     return {
@@ -106,6 +161,8 @@ export function summarizeProjectActivity(tasks: ProjectTaskRecord[]): ProjectAct
       stage: activeTask.stage,
       message: activeTask.message || "",
       ...taskProgress(activeTask),
+      activeCount: counts.runningCount,
+      attentionCount: counts.attentionCount,
     };
   }
 
@@ -113,12 +170,23 @@ export function summarizeProjectActivity(tasks: ProjectTaskRecord[]): ProjectAct
   // history of background jobs. Durable task failures belong in Status Center;
   // ProjectSummary.error and project statistics remain the project-health authority.
   const latest = current[0];
-  return { state: "idle", label: "", stage: latest?.stage || "", message: "", done: null, total: null };
+  return {
+    state: "idle",
+    label: "",
+    stage: latest?.stage || "",
+    message: "",
+    done: null,
+    total: null,
+    activeCount: 0,
+    attentionCount: counts.attentionCount,
+  };
 }
 
 export function useProjectActivities(baseUrl: string, projects: ProjectSummary[]) {
   const client = useMemo(() => new ProjectTaskClient(baseUrl), [baseUrl]);
+  const deviceClient = useMemo(() => new DeviceTaskClient(baseUrl), [baseUrl]);
   const [activities, setActivities] = useState<Record<string, ProjectActivitySummary>>({});
+  const [deviceStatus, setDeviceStatus] = useState<StatusBadgeSummary>(EMPTY_STATUS_SUMMARY);
 
   const readProjects = useCallback(async (targets: ProjectSummary[]): Promise<Record<string, ProjectActivitySummary>> => {
     const rows = await Promise.all(targets.map(async (project) => {
@@ -131,24 +199,38 @@ export function useProjectActivities(baseUrl: string, projects: ProjectSummary[]
     return Object.fromEntries(rows) as Record<string, ProjectActivitySummary>;
   }, [client]);
 
-  const refresh = useCallback(async (): Promise<Record<string, ProjectActivitySummary>> => {
-    if (!projects.length) {
-      setActivities({});
-      return {};
+  const readDeviceStatus = useCallback(async (): Promise<StatusBadgeSummary> => {
+    try {
+      const tasks = await deviceClient.list();
+      return summarizeTaskBadgeCounts(tasks, loadDismissedTaskIds());
+    } catch {
+      return EMPTY_STATUS_SUMMARY;
     }
-    const next = await readProjects(projects);
-    setActivities(next);
-    return next;
-  }, [projects, readProjects]);
+  }, [deviceClient]);
 
-  const refreshActive = useCallback(async (projectIds: string[]): Promise<Record<string, ProjectActivitySummary>> => {
+  const refresh = useCallback(async (): Promise<{ projects: Record<string, ProjectActivitySummary>; device: StatusBadgeSummary }> => {
+    const [nextProjects, nextDevice] = await Promise.all([
+      projects.length ? readProjects(projects) : Promise.resolve({} as Record<string, ProjectActivitySummary>),
+      readDeviceStatus(),
+    ]);
+    setActivities(nextProjects);
+    setDeviceStatus(nextDevice);
+    return { projects: nextProjects, device: nextDevice };
+  }, [projects, readDeviceStatus, readProjects]);
+
+  const refreshActive = useCallback(async (projectIds: string[]): Promise<{ projects: Record<string, ProjectActivitySummary>; device: StatusBadgeSummary }> => {
     const wanted = new Set(projectIds);
     const targets = projects.filter((project) => wanted.has(project.project_id));
-    if (!targets.length) return {};
-    const next = await readProjects(targets);
-    setActivities((current) => ({ ...current, ...next }));
-    return next;
-  }, [projects, readProjects]);
+    const [nextProjects, nextDevice] = await Promise.all([
+      targets.length ? readProjects(targets) : Promise.resolve({} as Record<string, ProjectActivitySummary>),
+      readDeviceStatus(),
+    ]);
+    if (targets.length) {
+      setActivities((current) => ({ ...current, ...nextProjects }));
+    }
+    setDeviceStatus(nextDevice);
+    return { projects: nextProjects, device: nextDevice };
+  }, [projects, readDeviceStatus, readProjects]);
 
   useEffect(() => {
     let cancelled = false;
@@ -161,8 +243,9 @@ export function useProjectActivities(baseUrl: string, projects: ProjectSummary[]
     async function fullMonitor(): Promise<void> {
       const next = await refresh();
       if (cancelled) return;
-      const active = activeIds(next);
-      if (!active.length) {
+      const active = activeIds(next.projects);
+      const anyActive = active.length > 0 || next.device.runningCount > 0;
+      if (!anyActive) {
         timer = globalThis.setTimeout(() => { void fullMonitor(); }, IDLE_FULL_POLL_MS);
         return;
       }
@@ -172,20 +255,39 @@ export function useProjectActivities(baseUrl: string, projects: ProjectSummary[]
     async function activeMonitor(projectIds: string[], tick: number): Promise<void> {
       const next = await refreshActive(projectIds);
       if (cancelled) return;
-      const active = activeIds(next);
-      if (!active.length || tick + 1 >= ACTIVE_TICKS_BEFORE_FULL_REFRESH) {
-        timer = globalThis.setTimeout(() => { void fullMonitor(); }, active.length ? ACTIVE_POLL_MS : IDLE_FULL_POLL_MS);
+      const active = activeIds(next.projects);
+      const anyActive = active.length > 0 || next.device.runningCount > 0;
+      if (!anyActive || tick + 1 >= ACTIVE_TICKS_BEFORE_FULL_REFRESH) {
+        timer = globalThis.setTimeout(() => { void fullMonitor(); }, anyActive ? ACTIVE_POLL_MS : IDLE_FULL_POLL_MS);
         return;
       }
       timer = globalThis.setTimeout(() => { void activeMonitor(active, tick + 1); }, ACTIVE_POLL_MS);
     }
 
+    const handleTaskChange = () => {
+      if (cancelled) return;
+      if (timer !== undefined) globalThis.clearTimeout(timer);
+      void fullMonitor();
+    };
+
+    globalThis.addEventListener?.(STATUS_TASKS_CHANGED_EVENT, handleTaskChange);
     void fullMonitor();
     return () => {
       cancelled = true;
       if (timer !== undefined) globalThis.clearTimeout(timer);
+      globalThis.removeEventListener?.(STATUS_TASKS_CHANGED_EVENT, handleTaskChange);
     };
   }, [refresh, refreshActive]);
 
-  return { activities, refreshActivities: refresh };
+  const statusSummary = useMemo<StatusBadgeSummary>(() => {
+    let runningCount = deviceStatus.runningCount;
+    let attentionCount = deviceStatus.attentionCount;
+    for (const item of Object.values(activities)) {
+      runningCount += item.activeCount ?? (item.state === "active" ? 1 : 0);
+      attentionCount += item.attentionCount ?? 0;
+    }
+    return { runningCount, attentionCount };
+  }, [activities, deviceStatus]);
+
+  return { activities, statusSummary, refreshActivities: refresh };
 }

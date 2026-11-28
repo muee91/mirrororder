@@ -205,10 +205,10 @@
   max-width: calc(100% - 6px);
   border: 1px solid var(--mo-tone, var(--mo-border-subtle));
   border-radius: 4px;
-  padding: 1px 4px;
+  padding: 1px 5px;
   color: var(--mo-text-primary);
   background: var(--mo-surface-pane);
-  font-size: 10px;
+  font-size: 11px;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -308,6 +308,26 @@
 }
 .review-monitor-cameras button { min-height: 28px; border: 1px solid var(--mo-border-subtle); border-radius: 5px; padding: 0 10px; color: var(--mo-text-secondary); background: var(--mo-surface-control); font-size: 12px; }
 .review-monitor-cameras button[aria-pressed="true"] { border-color: var(--mo-tone, var(--mo-accent)); color: var(--mo-text-primary); background: var(--mo-surface-selected); }
+.review-monitor-camera-role { color: var(--mo-text-muted); font-size: 11px; font-weight: 450; }
+.review-monitor-cameras button[aria-pressed="true"] .review-monitor-camera-role { color: var(--mo-text-secondary); }
+.review-take-roles { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin: 4px 0 2px; }
+.review-role-chip {
+  display: inline-flex;
+  align-items: center;
+  max-width: 110px;
+  padding: 1px 6px;
+  border: 1px solid var(--mo-border-subtle);
+  border-radius: 999px;
+  background: var(--mo-surface-control);
+  color: var(--mo-text-secondary);
+  font-size: 10.5px;
+  line-height: 1.45;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.review-role-chip.is-more { color: var(--mo-text-muted); padding-inline: 5px; }
+.review-role-filter { max-width: 140px; }
 .review-angle-notice { color: var(--mo-text-secondary); font-size: 11px; }
 .review-workspace [data-camera-tone="a"] { --mo-tone: #38b2ac; }
 .review-workspace [data-camera-tone="b"] { --mo-tone: #dd8b42; }

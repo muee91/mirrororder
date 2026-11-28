@@ -1,5 +1,7 @@
-import { useEffect, useState } from "react";
+import { isTauri } from "@tauri-apps/api/core";
+import { useEffect, useMemo, useState } from "react";
 import { DesktopClient, type MediaBindingSummary } from "../../api/desktop";
+import { PlatformClient } from "../../api/platform";
 import { syncRecordingStatusLabel, type MulticamSyncTimeline as SyncTimeline } from "../../api/syncTimeline";
 import { SyncInspectionWorkbench } from "./SyncInspectionWorkbench";
 import "./multicam-sync-timeline.css";
@@ -66,9 +68,42 @@ function mediaTypeCounts(sources: MediaBindingSummary | null): { video: number; 
   return { video, audio };
 }
 
+function folderDisplayName(rootPath: string): string {
+  const trimmed = rootPath.replace(/[\\/]+$/, "");
+  if (!trimmed) return rootPath;
+  const parts = trimmed.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || trimmed;
+}
+
+function liveInventoryVideoCount(message: string | undefined): number | null {
+  if (!message) return null;
+  const match = message.match(/已盘点\s*(\d+)\s*条视频/);
+  if (!match) return null;
+  const count = Number(match[1]);
+  return Number.isFinite(count) && count > 0 ? count : null;
+}
+
 export function SyncTaskWorkspace({ syncTimeline, baseUrl, onMulticamSync, onInspect, onOpenDelivery, onRestart, onRebaseOffsets, onCancel, onRepair, onOpenStatus, command, submissionError }: Props) {
+  const platform = useMemo(() => new PlatformClient(), []);
   const [sources, setSources] = useState<MediaBindingSummary | null>(null);
   const [sourcesUnreadable, setSourcesUnreadable] = useState(false);
+  const [alignNotice, setAlignNotice] = useState("");
+  const [alignSubmitting, setAlignSubmitting] = useState(false);
+  const unscannedRootNames = syncTimeline.unscanned_root_names ?? [];
+
+  async function alignNewRoots(): Promise<void> {
+    if (!baseUrl || alignSubmitting) return;
+    setAlignSubmitting(true);
+    setAlignNotice("");
+    try {
+      await new DesktopClient(baseUrl).alignRecordings(syncTimeline.project_id);
+      setAlignNotice("已提交独立录音对齐任务，不重跑视频同步；可在同步核对的「同期录音」抽屉或状态中心查看进度。");
+    } catch (reason) {
+      setAlignNotice(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setAlignSubmitting(false);
+    }
+  }
   useEffect(() => {
     if (!baseUrl || !syncTimeline.project_id) return;
     let active = true;
@@ -93,8 +128,10 @@ export function SyncTaskWorkspace({ syncTimeline, baseUrl, onMulticamSync, onIns
   const hasCheckpoints = running && task?.stage === "sync" && done !== null && total !== null && done <= total;
   const stepIndex = complete ? 3 : loading || unreadable ? -1
     : task?.stage === "analysis" ? 2 : task?.stage === "sync" ? 1 : problem ? -1 : 0;
-  const sourceRoots = sourcesUnreadable ? "暂不可读" : sources ? `${sources.roots.length} 个` : "读取中";
-  const inaccessible = !sourcesUnreadable ? sources?.unavailable_roots?.length ?? 0 : 0;
+  const sourceRootList = !sourcesUnreadable ? sources?.roots ?? [] : [];
+  const unavailableRootSet = new Set(!sourcesUnreadable ? sources?.unavailable_roots ?? [] : []);
+  const sourceRoots = sourcesUnreadable ? "暂不可读" : sources ? `${sourceRootList.length} 个` : "读取中";
+  const inaccessible = unavailableRootSet.size;
   const lastActivity = task?.updated_at || task?.completed_at;
   const latestMessage = unreadable ? "等待状态恢复" : task?.message || syncTimeline.message;
   const primaryLabel = complete ? "进入同步核对"
@@ -107,9 +144,33 @@ export function SyncTaskWorkspace({ syncTimeline, baseUrl, onMulticamSync, onIns
   const cameras = syncTimeline.cameras.length ? syncTimeline.cameras.join(" / ") : "待识别";
   const recordingStatus = syncRecordingStatusLabel(syncTimeline);
   const sourceMediaCounts = sourcesUnreadable ? null : mediaTypeCounts(sources);
-  const inventoryState = sourcesUnreadable ? "暂不可读" : sources ? "尚未扫描" : "读取中";
-  const preflightVideo = sourceMediaCounts ? `${sourceMediaCounts.video.toLocaleString()} 个文件` : inventoryState;
-  const preflightAudio = sourceMediaCounts ? `${sourceMediaCounts.audio.toLocaleString()} 个文件` : inventoryState;
+  const liveScannedVideos = running ? liveInventoryVideoCount(task?.message) : null;
+  const preflightVideo = sourceMediaCounts
+    ? `${sourceMediaCounts.video.toLocaleString()} 个文件`
+    : liveScannedVideos !== null
+      ? `已盘点 ${liveScannedVideos.toLocaleString()} 条`
+      : running
+        ? "同步盘点中…"
+        : sourcesUnreadable
+          ? "暂不可读"
+          : sources
+            ? "同步时自动盘点"
+            : "读取中";
+  const preflightAudio = sourceMediaCounts
+    ? `${sourceMediaCounts.audio.toLocaleString()} 个文件`
+    : running
+      ? "同步盘点中…"
+      : sourcesUnreadable
+        ? "暂不可读"
+        : sources
+          ? "同步时自动盘点"
+          : "读取中";
+  const preflightCameras = running ? "同步识别中…" : "同步时自动识别";
+  const repairButtonLabel = inaccessible > 0
+    ? "修复素材目录…"
+    : running
+      ? "查看素材目录 / 换盘重连"
+      : "管理素材目录 / 换盘重连";
 
   return (
     <section className="multicam-sync-gate" aria-label="多机位同步任务">
@@ -140,14 +201,54 @@ export function SyncTaskWorkspace({ syncTimeline, baseUrl, onMulticamSync, onIns
         <div className="sync-task-body">
           <section className="sync-task-sources" aria-labelledby="sync-task-sources-title">
             <h2 id="sync-task-sources-title">素材来源</h2>
+            {sourceRootList.length > 0 ? (
+              <ul className="sync-task-root-list" aria-label="原始素材目录">
+                {sourceRootList.map((root) => {
+                  const missingRoot = unavailableRootSet.has(root);
+                  return (
+                    <li key={root} className={`sync-task-root-item${missingRoot ? " is-missing" : ""}`}>
+                      <div className="sync-task-root-head">
+                        <strong title={root}>{folderDisplayName(root)}</strong>
+                        <span className={`sync-task-root-badge${missingRoot ? " is-missing" : " is-ok"}`}>
+                          {missingRoot ? "无法读取" : "可读"}
+                        </span>
+                      </div>
+                      <code title={root}>{root}</code>
+                      {isTauri() && !missingRoot ? (
+                        <button
+                          type="button"
+                          className="secondary sync-task-root-reveal"
+                          onClick={() => void platform.reveal(root).catch(() => undefined)}
+                        >
+                          在 Finder 中打开
+                        </button>
+                      ) : null}
+                    </li>
+                  );
+                })}
+              </ul>
+            ) : null}
             <dl>
               <div><dt>原始目录</dt><dd>{sourceRoots}</dd></div>
               <div><dt>视频</dt><dd>{syncTimeline.ready ? footage : preflightVideo}</dd></div>
-              <div><dt>机位</dt><dd>{syncTimeline.ready ? cameras : "同步时识别"}</dd></div>
+              <div><dt>机位</dt><dd>{syncTimeline.ready ? cameras : preflightCameras}</dd></div>
               <div><dt>同期录音</dt><dd data-state={syncTimeline.ready ? recordingStatus.state : undefined}>{syncTimeline.ready ? recordingStatus.label : preflightAudio}</dd></div>
             </dl>
-            {inaccessible > 0 && <p className="sync-task-warning" role="status">{inaccessible} 个原始目录不可访问</p>}
-            {onRepair && <button type="button" className="secondary" onClick={onRepair}>检查本机素材</button>}
+            {inaccessible > 0 && <p className="sync-task-warning" role="status">{inaccessible} 个原始目录不可访问，请检查外接硬盘连接或更换目录。</p>}
+            {complete && baseUrl && unscannedRootNames.length > 0 && (
+              <div className="sync-task-sources-footer">
+                <button type="button" disabled={alignSubmitting} onClick={() => void alignNewRoots()}>
+                  {alignSubmitting ? "正在提交录音对齐…" : `对齐新增目录「${unscannedRootNames.join("、")}」的录音`}
+                </button>
+                <small>{alignNotice || "新增目录只扫描并对齐独立 WAV 录音，不重跑视频同步。"}</small>
+              </div>
+            )}
+            {onRepair && (
+              <div className="sync-task-sources-footer">
+                <button type="button" className={inaccessible > 0 ? "" : "secondary"} onClick={onRepair}>{repairButtonLabel}</button>
+                <small>{inaccessible > 0 ? "硬盘盘符或目录变动时可在此重连。" : "仅在换硬盘或移动素材文件夹时需要。"}</small>
+              </div>
+            )}
           </section>
 
           <section className="sync-task-stages" aria-labelledby="sync-task-stages-title">

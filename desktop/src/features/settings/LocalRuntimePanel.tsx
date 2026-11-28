@@ -78,7 +78,12 @@ export function LocalRuntimePanel({ baseUrl }: Props) {
     }
   }
 
-  useEffect(() => { void reload(); }, [client]);
+  useEffect(() => {
+    void reload();
+    const onGlobalRefresh = () => { void reload(true); };
+    globalThis.addEventListener("mirrororder:settings-refresh", onGlobalRefresh);
+    return () => globalThis.removeEventListener("mirrororder:settings-refresh", onGlobalRefresh);
+  }, [client]);
 
   useEffect(() => {
     if (!runtime) return;

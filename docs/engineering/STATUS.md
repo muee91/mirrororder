@@ -103,3 +103,10 @@
 - 1180px 宽窗口实测了项目标题长度、素材缺失提示和新增场记草稿。项目页签、素材库 12 个常用控件和场记 5 个常用控件在这些状态切换时位置一致。
 
 **目前是本机验收候选版，不是可无条件投入生产的正式发行版。** 只在真实项目备份与独立测试副本上核对，问题按目标提交、输入类型、操作位置和日志收集。
+
+## 11 月 27 日同步异常分诊、录音波形与统一重生成候选
+
+- **同步异常分诊与录音核对升级**：`sync_timeline_runtime` 透出 `triage_summary`（`locked / needs_review / unmatched / excluded`）与视频 `anomalies`（未分类机位、缺失时间码、已人工偏移）；`waveform_runtime` 支持 `sync-recording:` 独立 poly-WAV 分声道峰值缓存；`media_playback_runtime` 支持本地试听待确认 WAV；新增 `recording_force_match.py` 提供播放头附近 ±15s 局部互相关吸附提案（`authority: false`，仅作人工确认建议）；前端 `SyncInspectionWorkbench` 增加异常分诊跳转条，`SyncRecordingMonitor` 增加分诊筛选、poly-WAV 声道切换、双轨声波对照、录音帧微调与局部吸附确认流。
+- **统一标准交付重生成与分项预检**：新增 `nle_delivery/sync_delivery_rebuild.py`（`sync_delivery_rebuild` durable task），按当前 `clip_offsets`、`recording_offsets` 与已确认原 WAV 在全新不可变版本目录 `交付/同步-{version}/` 生成 Premiere / Final Cut Pro / 剪映标准交换文件并输出无路径 `delivery_receipt.json`；`resolve_plan.py` 与 `resolve_delivery.py` 同步纳入 `recording_offsets`、`offset_revision` 与 `recording_alignment_revision` 的 `stale` 判定；`SyncDeliveryWorkspace` 展示按 NLE 定制的结构化 `preflight_checks`、校验回执与一键/单目标重生成入口。
+- **完整源码门禁与 macOS 候选包 PASS**：`python3 scripts/check_full.py` 通过 1,344 项 Python 测试、143 个 Vitest 测试文件、27 项 Timeline Core 测试、57 项 Tauri Host Rust 测试与 Vite 生产构建；`desktop/src-tauri/target/release/bundle/macos/镜序.app`（405.26 MiB）完成打包、ad-hoc 签名与 `MIRRORORDER_REQUIRE_CODESIGN=1 npm run verify:macos-bundle` 校验。
+- **未运行项（NOT RUN）**：真实长剧全量 poly-WAV 压测、DaVinci Resolve / Premiere Pro / Final Cut Pro / 剪映专业版实机导入验收、Windows 原生打包在本轮均未执行。

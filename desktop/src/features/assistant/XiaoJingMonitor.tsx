@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { errorMessage, HostConnectionError } from "../../api/host";
 import { PlatformClient } from "../../api/platform";
 import { ProjectActionClient } from "../../api/projectActions";
@@ -26,6 +26,7 @@ export function XiaoJingMonitor({ baseUrl, projectId, row, onClose, onPlaying, o
   const videoRef = useRef<HTMLVideoElement>(null);
   const active = useRef(false);
   const [source, setSource] = useState<ResolvedEvidenceSource | null>(null);
+  const [videoAspect, setVideoAspect] = useState<number | null>(null);
   const [problem, setProblem] = useState("");
   const [notice, setNotice] = useState("");
   const [revealing, setRevealing] = useState(false);
@@ -84,12 +85,24 @@ export function XiaoJingMonitor({ baseUrl, projectId, row, onClose, onPlaying, o
   const fileName = (metadata?.file_name || source?.name || title).split(/[\\/]/).pop() || title;
   const time = source ? evidenceTimeRange(source.start, source.end) : "";
 
+  const isPortrait = videoAspect !== null && videoAspect < 0.92;
+
   return <section className="xj-monitor" id="xj-inline-monitor" aria-label="证据监看">
     <div className="xj-monitor-content">
-      <div className="xj-monitor-frame">
+      <div
+        className="xj-monitor-frame"
+        data-portrait={isPortrait ? "true" : undefined}
+        style={videoAspect !== null ? ({ "--xj-monitor-aspect": String(videoAspect) } as CSSProperties) : undefined}
+      >
         {source && !problem ? <video ref={videoRef} src={source.url} controls playsInline preload="auto"
           aria-label="原片片段"
-          onLoadedMetadata={(event) => play(event.currentTarget)}
+          onLoadedMetadata={(event) => {
+            const target = event.currentTarget;
+            if (target.videoWidth > 0 && target.videoHeight > 0) {
+              setVideoAspect(Math.max(0.45, Math.min(2.4, target.videoWidth / target.videoHeight)));
+            }
+            play(target);
+          }}
           onPlaying={() => onPlaying(true)}
           onPause={() => onPlaying(false)}
           onEnded={() => onPlaying(false)}

@@ -125,7 +125,7 @@ def test_face_index_samples_multiple_cameras_without_dense_video_scan(tmp_path: 
     assert result["observations"] == 1
     with database.connection() as connection:
         version = connection.execute("SELECT value FROM meta WHERE key='identity:project:face:G1'").fetchone()[0]
-    assert str(version).startswith("face-v4-prototypes|")
+    assert str(version).startswith("face-v5-adaface-tracks|")
 
 
 def test_speaker_index_prefers_true_diarized_turns(tmp_path: Path) -> None:
@@ -249,3 +249,180 @@ def test_confirmed_visible_role_alone_never_auto_confirms_mapping(monkeypatch, t
     decision = apply_identity_rescue(config)["groups"]["G1"]
     assert decision["status"] == "needs_review"
     assert decision["evidence"]["identity"]["visible_roles"] == ["王强"]
+
+
+def test_speaker_global_clustering_cannot_link_short_attach_and_human_preserve(tmp_path: Path) -> None:
+    from script_organizer.speaker_cluster_engine import cluster_speaker_turns
+
+    turns = [
+        {"group_id": "G1", "clip_id": "C1", "start": 0.0, "end": 2.5, "embedding": [1.0, 0.0, 0.0, 0.0]},
+        # Overlapping in same (G1, C1) with identical vector -> Cannot-Link!
+        {"group_id": "G1", "clip_id": "C1", "start": 0.5, "end": 2.8, "embedding": [0.99, 0.05, 0.0, 0.0]},
+        # Same speaker in G2 -> merges with turn 0
+        {"group_id": "G2", "clip_id": "C2", "start": 1.0, "end": 3.5, "embedding": [0.98, 0.0, 0.1, 0.0]},
+        # Short turn (< 1.2s) in G3 -> attaches to core cluster
+        {"group_id": "G3", "clip_id": "C3", "start": 0.0, "end": 0.8, "embedding": [0.95, 0.0, 0.15, 0.0]},
+    ]
+    res = cluster_speaker_turns(turns, core_threshold=0.65, attach_threshold=0.58, min_core_duration=1.2)
+    assert res["dropped_indices"] == []
+    clusters = [set(c["track_indices"]) for c in res["clusters"]]
+    assert {0, 2, 3} in clusters
+    assert {1} in clusters
+
+    # Verify IdentityIndexer writes speaker-v3-global| and preserves human-confirmed label
+    material = {
+        "stats": {"groups": 1, "clips": 1},
+        "groups": [{"group_id": "G1", "start": 0.0, "end": 5.0, "duration": 5.0, "cameras": ["B"], "members": [{"clip_id": "CB", "camera": "B", "source_start": 0.0, "source_end": 5.0, "duration": 5.0}]}],
+        "clips": [],
+    }
+    config = _config(tmp_path, material)
+    media_path = tmp_path / "CB.mov"
+    media_path.write_bytes(b"media")
+    database = WorkspaceDatabase("ws", tmp_path / "workspace2.sqlite3")
+    indexer = IdentityIndexer(
+        "ws", "project", config,
+        database=database,
+        media_store=_MediaStore({"CB": media_path}),
+        speaker_provider=_DiarizationProvider(),
+    )
+    indexer.run("speaker")
+    with database.connection() as connection:
+        version = connection.execute("SELECT value FROM meta WHERE key='identity:project:speaker:G1'").fetchone()[0]
+    assert str(version).startswith("speaker-v3-global|")
+    with database.connection() as connection:
+        first_id = connection.execute(
+            "SELECT identity_id FROM identity_observations WHERE project_id='project' AND kind='speaker' LIMIT 1"
+        ).fetchone()[0]
+    IdentityLibrary(database, "project").update(first_id, label="演员王强", role_name="王强")
+    indexer.run("speaker")
+    with database.connection() as connection:
+        row = connection.execute(
+            "SELECT label, role_name FROM identities WHERE project_id='project' AND identity_id=?",
+            (first_id,),
+        ).fetchone()
+    assert row is not None and row["label"] == "演员王强" and row["role_name"] == "王强"
+
+
+def test_face_cache_prunes_raw_frames_after_confidence_and_cleans_orphan_crops(tmp_path: Path) -> None:
+    material = {
+        "stats": {"groups": 2, "clips": 2},
+        "groups": [
+            {
+                "group_id": "G1",
+                "start": 0.0,
+                "end": 10.0,
+                "duration": 10.0,
+                "cameras": ["A"],
+                "members": [
+                    {"clip_id": "C1", "camera": "A", "source_start": 0.0, "source_end": 10.0, "duration": 10.0},
+                ],
+            },
+            {
+                "group_id": "G2",
+                "start": 10.0,
+                "end": 20.0,
+                "duration": 10.0,
+                "cameras": ["A"],
+                "members": [
+                    {"clip_id": "C2", "camera": "A", "source_start": 0.0, "source_end": 10.0, "duration": 10.0},
+                ],
+            },
+        ],
+        "clips": [],
+    }
+    config = _config(tmp_path, material)
+    media = {}
+    for cid in ("C1", "C2"):
+        p = tmp_path / f"{cid}.mov"
+        p.write_bytes(b"media")
+        media[cid] = p
+
+    created_raw: dict[str, list[Path]] = {"C1": [], "C2": []}
+    created_crops: dict[str, Path] = {}
+    orphan_crop_holder: dict[str, Path] = {}
+
+    def extract_frames(path: str, start: float, end: float | None, count: int, output: Path) -> list[dict]:
+        cid = Path(path).stem
+        output.mkdir(parents=True, exist_ok=True)
+        bursts_dir = output / "bursts"
+        bursts_dir.mkdir(parents=True, exist_ok=True)
+        (bursts_dir / "burst-000100-01.jpg").write_bytes(b"burst-jpeg-bytes")
+        rows = []
+        for idx in range(min(count, 4)):
+            frame = output / f"track-{idx + 1:03d}.jpg"
+            frame.write_bytes(b"full-frame-jpeg-payload")
+            created_raw[cid].append(frame)
+            rows.append({"path": str(frame), "source_time": start + idx + 1.0})
+        return rows
+
+    class _CacheTestProvider:
+        def extract_with_metadata(self, rows: list[dict]) -> list[dict]:
+            cid = str(rows[0]["clip_id"])
+            crop_dir = Path(str(rows[0]["face_crop_dir"]))
+            crop_dir.mkdir(parents=True, exist_ok=True)
+            crop_path = crop_dir / f"face-{cid}.jpg"
+            crop_path.write_bytes(b"portrait-crop")
+            created_crops[cid] = crop_path
+            if cid == "C1":
+                orphan = crop_dir / "face-stale-orphan.jpg"
+                orphan.write_bytes(b"orphan-crop")
+                orphan_crop_holder["path"] = orphan
+                return [
+                    {
+                        "embedding": [1.0, 0.0, 0.0, 0.0],
+                        "confidence": 0.96,
+                        "clip_id": cid,
+                        "start": 1.0,
+                        "end": 4.0,
+                        "metadata": {
+                            "camera": "A",
+                            "source_frame_path": str(rows[0]["path"]),
+                            "face_crop_path": str(crop_path),
+                            "track_confident": True,
+                            "quality_norm": 21.0,
+                            "frontal_score": 0.90,
+                            "bbox": [100, 100, 90, 110],
+                        },
+                    }
+                ]
+            # C2 is an uncertain single-take face -> its single anchor raw frame should be preserved, others pruned
+            return [
+                {
+                    "embedding": [0.0, 1.0, 0.0, 0.0],
+                    "confidence": 0.86,
+                    "clip_id": cid,
+                    "start": 1.0,
+                    "end": 2.0,
+                    "metadata": {
+                        "camera": "A",
+                        "source_frame_path": str(rows[0]["path"]),
+                        "face_crop_path": str(crop_path),
+                        "track_confident": False,
+                        "quality_norm": 18.0,
+                        "frontal_score": 0.65,
+                        "bbox": [100, 100, 90, 110],
+                    },
+                }
+            ]
+
+    database = WorkspaceDatabase("ws", tmp_path / "workspace_cache.sqlite3")
+    indexer = IdentityIndexer(
+        "ws",
+        "project",
+        config,
+        database=database,
+        media_store=_MediaStore(media),
+        face_provider=_CacheTestProvider(),
+        frame_extractor=extract_frames,
+    )
+    res = indexer.run("face")
+    assert res["processed"] == 2
+    assert res["cache_cleanup"]["pruned_files"] >= 1
+    # G1 (confident): all raw frames & bursts removed, portrait crop kept, orphan crop swept
+    assert all(not p.exists() for p in created_raw["C1"])
+    assert created_crops["C1"].is_file()
+    assert not orphan_crop_holder["path"].exists()
+    # G2 (uncertain single-take): only rows[0] anchor raw frame retained, other raw frames pruned, portrait crop kept
+    assert created_raw["C2"][0].is_file()
+    assert all(not p.exists() for p in created_raw["C2"][1:])
+    assert created_crops["C2"].is_file()

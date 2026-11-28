@@ -94,11 +94,14 @@ def build_resolve_plan(
     diagnostics = []
     report = json.loads((output / "sync" / "sync_report.json").read_text(encoding="utf-8"))
     alignment = report.get("recording_alignment", {})
+    rec_placements = (timeline.get("recordings") or {}).get("placements") or []
+    rec_at_by_id = {str(row.get("media_id") or ""): int(row["at"]) for row in rec_placements if isinstance(row, dict) and row.get("media_id")}
     if alignment.get("status") == "confirmed" and alignment.get("sync_task_id") == timeline["task"]["task_id"]:
         for entry in alignment.get("placements", []):
             track = str(entry["track"]).strip()
             name = str(entry["name"])
-            start, source, length = (entry[key] for key in ("at", "source", "frames"))
+            start = rec_at_by_id.get(str(entry.get("media_id") or ""), entry["at"])
+            source, length = entry["source"], entry["frames"]
             if not track or track in timeline["cameras"] or Path(name).suffix.lower() != ".wav":
                 raise ValueError("同期录音需使用独立具名音轨与 WAV 文件")
             if any(type(value) is not int for value in (start, source, length)) or source < 0 or length <= 0:
@@ -151,4 +154,6 @@ def build_resolve_plan(
         "rate": [numerator, denominator], "size": size, "frames": compact + last_end - last_start,
         "gaps": len(blocks) - 1, "tracks": tracks, "recordings": recordings,
         "opening_frame": opening_frame, "sync_task_id": timeline["task"]["task_id"],
+        "offset_revision": int(timeline.get("offset_revision", 0) or 0),
+        "recording_alignment_revision": int(alignment.get("revision", 0) or 0) if alignment.get("status") == "confirmed" else 0,
     }

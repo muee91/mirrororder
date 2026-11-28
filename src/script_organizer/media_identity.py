@@ -50,6 +50,9 @@ def device_state_dir() -> Path:
     override = os.environ.get("MIRRORORDER_DEVICE_STATE_DIR", "").strip()
     if override:
         return Path(override).expanduser()
+    data_override = os.environ.get("MIRRORORDER_DATA_DIR", "").strip()
+    if data_override:
+        return Path(data_override).expanduser().resolve()
     if platform.system() == "Darwin":
         return Path.home() / "Library" / "Application Support" / "MirrorOrder"
     if os.name == "nt":

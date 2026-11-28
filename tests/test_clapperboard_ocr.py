@@ -294,3 +294,50 @@ def test_disabled_provider_is_rejected_without_network() -> None:
         with pytest.raises(ValueError, match="未启用多模态视觉模型"):
             extract_clapperboard_proposal(frames=_FRAMES, config=VisionProviderConfig())
     urlopen.assert_not_called()
+
+
+def test_clap_peak_detection_and_non_slate_fallback(tmp_path: Path) -> None:
+    import numpy as np
+    from script_organizer.clapperboard_ocr import (
+        DEFAULT_SAMPLE_TIMES,
+        detect_clap_peak_seconds,
+        resolve_clapperboard_sample_times,
+    )
+
+    video = tmp_path / "shot.mov"
+    video.write_bytes(b"fake")
+    sr = 16000
+    rng = np.random.default_rng(7)
+    base = rng.normal(0.0, 0.005, size=sr * 6).astype(np.float32)
+    # Sharp clap impulse at t = 3.2s
+    clap_idx = int(3.2 * sr)
+    base[clap_idx : clap_idx + 120] += 0.85 * np.exp(-np.arange(120) / 25.0).astype(np.float32)
+
+    with mock.patch("script_organizer.clapperboard_ocr.shutil.which", return_value="/usr/bin/ffmpeg"), mock.patch(
+        "script_organizer.clapperboard_ocr.subprocess.run",
+        return_value=subprocess.CompletedProcess(["ffmpeg"], 0, stdout=base.astype("<f4").tobytes(), stderr=b""),
+    ):
+        t_clap = detect_clap_peak_seconds(video)
+        assert t_clap is not None and abs(t_clap - 3.2) <= 0.06
+        times, peak = resolve_clapperboard_sample_times(video)
+        assert peak is not None and abs(peak - 3.2) <= 0.06
+        assert len(times) == 3
+        assert abs(times[0] - (peak - 0.6)) < 0.02
+
+    # Continuous speech/noise with NO clap -> returns None and falls back to DEFAULT_SAMPLE_TIMES
+    speech = rng.normal(0.0, 0.15, size=sr * 6).astype(np.float32)
+    with mock.patch("script_organizer.clapperboard_ocr.shutil.which", return_value="/usr/bin/ffmpeg"), mock.patch(
+        "script_organizer.clapperboard_ocr.subprocess.run",
+        return_value=subprocess.CompletedProcess(["ffmpeg"], 0, stdout=speech.astype("<f4").tobytes(), stderr=b""),
+    ):
+        assert detect_clap_peak_seconds(video) is None
+        times, peak = resolve_clapperboard_sample_times(video)
+        assert peak is None
+        assert times == DEFAULT_SAMPLE_TIMES
+
+    # Silent / ffmpeg failure -> returns None cleanly
+    with mock.patch("script_organizer.clapperboard_ocr.shutil.which", return_value="/usr/bin/ffmpeg"), mock.patch(
+        "script_organizer.clapperboard_ocr.subprocess.run",
+        side_effect=OSError("ffmpeg failed"),
+    ):
+        assert detect_clap_peak_seconds(video) is None
