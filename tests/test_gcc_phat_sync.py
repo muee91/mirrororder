@@ -100,3 +100,89 @@ def test_force_match_local_recovers_reverberated_eq_mismatched_recording() -> No
     win_idx, best, _alt = hit
     assert abs(win_idx - start) <= int(0.01 * FM_SR)
     assert best >= 0.45
+
+
+def test_discover_tc_prior_handles_late_joining_camera(tmp_path: Path) -> None:
+    import pandas as pd
+
+    sync = _load_sync_module(tmp_path)
+    audio_dir = tmp_path / "work" / "audio"
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(77)
+
+    # Cam A starts at 08:00 (28800s) and shoots through 14:00 (50400s).
+    # Cam D joins 2 hours late at 10:00 (36000s) with free-run TC ~0s offset.
+    a_rows = []
+    d_rows = []
+    for k in range(6):
+        t_a = 28800.0 + k * 3600.0
+        aid = f"camA_{k}"
+        sig = rng.normal(0.0, 0.25, size=16000 * 14).astype(np.float32)
+        sig.tofile(audio_dir / f"{aid}.f32")
+        a_rows.append({"id": aid, "day": "D1", "cam": "A", "dur": 14.0, "tc_s": t_a, "anchor_s": t_a, "clipn": k + 1})
+        if k >= 2:
+            # Cam D starts at k=2 (t=36000s), shifted by +0.25s in real time
+            did = f"camD_{k}"
+            d_sig = sig[int(0.25 * 16000) : int(12.25 * 16000)]
+            d_sig.tofile(audio_dir / f"{did}.f32")
+            d_rows.append({"id": did, "day": "D1", "cam": "D", "dur": 12.0, "tc_s": t_a + 0.25, "anchor_s": t_a + 0.25, "clipn": k - 1})
+
+    gA = pd.DataFrame(a_rows)
+    gD = pd.DataFrame(d_rows)
+    naive_t0_delta = float(gD["tc_s"].iloc[0] - gA["tc_s"].iloc[0])  # +7200.25s (WRONG!)
+    assert naive_t0_delta > 7000.0
+
+    discovered = sync.discover_tc_prior(gA, gD, naive_t0_delta)
+    assert abs(discovered) < 5.0
+
+
+def test_joint_fit_clamps_unphysical_drift_and_rejects_noise(tmp_path: Path) -> None:
+    sync = _load_sync_module(tmp_path)
+    # True offset for Cam B is delta_B(t) = +10e-6 * t + 0.50 (10 ppm drift)
+    true_pts = [(30000.0 + k * 5000.0, 10e-6 * (30000.0 + k * 5000.0) + 0.50, 80.0) for k in range(6)]
+    # Inject 8 garbage outliers (>50% noise!) with lower confidence
+    noise_pts = [(32000.0 + k * 4000.0, -50.0 + k * 13.7, 25.0) for k in range(8)]
+    fit = sync.joint_fit({("A", "B"): true_pts + noise_pts}, ["A", "B"])
+    a_b, b_b = fit["B"]
+    assert abs(a_b) <= sync.MAX_DRIFT_PPM + 1e-12
+    # Check evaluated delta at midpoint t=45000s
+    pred_mid = a_b * 45000.0 + b_b
+    true_mid = 10e-6 * 45000.0 + 0.50
+    assert abs(pred_mid - true_mid) < 0.02
+
+
+def test_refine_positions_per_clip_removes_nonlinear_camera_jitter(tmp_path: Path) -> None:
+    import pandas as pd
+
+    sync = _load_sync_module(tmp_path)
+    audio_dir = tmp_path / "work" / "audio"
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(91)
+
+    # 3 overlapping clips with non-linear RTC jitter (+180ms, -240ms, +310ms) + 1 solo clip
+    jitters = [0.180, -0.240, 0.310]
+    a_rows = []
+    b_rows = []
+    for k, jitter in enumerate(jitters):
+        t0 = 1000.0 + k * 120.0
+        base = rng.normal(0.0, 0.25, size=16000 * 24).astype(np.float32)
+        aid = f"refA_{k}"
+        bid = f"refB_{k}"
+        base.tofile(audio_dir / f"{aid}.f32")
+        # Cam B truly starts at t0 + 1.0s (so b[0] == base[1.0s]),
+        # but its global linear prior pos is off by `jitter`!
+        b_audio = base[16000 : 16000 * 19]
+        b_audio.tofile(audio_dir / f"{bid}.f32")
+        a_rows.append({"id": aid, "day": "D1", "cam": "A", "dur": 24.0, "tc_s": t0, "anchor_s": t0, "clipn": k + 1, "pos": t0})
+        b_rows.append({
+            "id": bid, "day": "D1", "cam": "B", "dur": 18.0,
+            "tc_s": t0 + 1.0 + jitter, "anchor_s": t0 + 1.0 + jitter,
+            "clipn": k + 1, "pos": t0 + 1.0 + jitter,
+        })
+
+    cams_pos = {"A": pd.DataFrame(a_rows), "B": pd.DataFrame(b_rows)}
+    refined = sync.refine_positions_per_clip(cams_pos, ["A", "B"], "A", nproc=1)
+    for k in range(len(jitters)):
+        true_b_pos = 1000.0 + k * 120.0 + 1.0
+        got_b_pos = float(refined["B"].iloc[k]["pos"])
+        assert abs(got_b_pos - true_b_pos) < 0.003, f"clip {k}: err={(got_b_pos - true_b_pos)*1000:.2f}ms"

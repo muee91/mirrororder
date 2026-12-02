@@ -13,12 +13,13 @@ interface Props {
   sourceTime: number;
   playing: boolean;
   muteListening?: boolean;
+  fallbackAudio?: boolean;
   panLeft?: boolean;
   clock?: SyncPreviewClock;
   onVideoAspect?: (ratio: number) => void;
 }
 
-export function SyncAnglePreview({ src, sourceTime, playing, muteListening = false, panLeft = false, clock, onVideoAspect }: Props) {
+export function SyncAnglePreview({ src, sourceTime, playing, muteListening = false, fallbackAudio = false, panLeft = false, clock, onVideoAspect }: Props) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const pannerRef = useRef<{ ctx: AudioContext; panner: StereoPannerNode; el: HTMLVideoElement } | null>(null);
   const [hasMetadata, setHasMetadata] = useState(false);
@@ -81,7 +82,7 @@ export function SyncAnglePreview({ src, sourceTime, playing, muteListening = fal
 
   return <>
     <video className="multicam-sync-video" ref={attach} src={src} aria-hidden="true"
-      data-listening={clock ? "" : undefined} muted={!clock || muteListening} hidden={failed} playsInline preload="auto"
+      data-listening={clock ? "" : undefined} muted={(!clock && !fallbackAudio) || muteListening} hidden={failed} playsInline preload="auto"
       onLoadedMetadata={event => {
         setHasMetadata(true);
         const target = event.currentTarget;

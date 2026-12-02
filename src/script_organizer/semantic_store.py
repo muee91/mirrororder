@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sqlite3
 import struct
 from datetime import datetime, timezone
@@ -11,6 +12,11 @@ from .workspace_db import WorkspaceDatabase
 
 
 SEMANTIC_STORE_CONTRACT = "semantic_index.v1"
+_DIALOGUE_NOISE_RE = re.compile(r"[\s，。！？、；：,.!?;:'\"“”‘’（）()\[\]【】《》—…·\-]+")
+
+
+def _compact_text(value: str) -> str:
+    return _DIALOGUE_NOISE_RE.sub("", str(value or "").casefold())
 
 
 def _now() -> str:
@@ -394,6 +400,26 @@ class SemanticStore:
                         document_ids.append(document_id)
                         if len(document_ids) >= limit:
                             break
+            # Punctuation-tolerant & multi-keyword recall for spoken Chinese dialogue
+            # (e.g. "不要走" matches "不要，走！", "雪中送炭 别来" matches both terms).
+            if len(document_ids) < limit:
+                raw_terms = [part for part in needle.split() if part.strip()]
+                compact_terms = [term for term in (_compact_text(part) for part in raw_terms) if term]
+                if compact_terms:
+                    candidates = connection.execute(
+                        f"SELECT document_id, text FROM semantic_documents doc WHERE {scope} ORDER BY updated_at DESC LIMIT 8000",
+                        parameters,
+                    ).fetchall()
+                    for row in candidates:
+                        document_id = str(row[0])
+                        if document_id in seen:
+                            continue
+                        compacted = _compact_text(str(row[1] or ""))
+                        if compacted and all(term in compacted for term in compact_terms):
+                            seen.add(document_id)
+                            document_ids.append(document_id)
+                            if len(document_ids) >= limit:
+                                break
             if not document_ids:
                 return []
             placeholders = ",".join("?" for _ in document_ids)
@@ -421,13 +447,19 @@ class SemanticStore:
                 "SELECT source, COUNT(*) AS count, SUM(CASE WHEN embedding_dim > 0 THEN 1 ELSE 0 END) AS vectors FROM semantic_documents WHERE project_id=? GROUP BY source",
                 (project_id,),
             ).fetchall()
+            speech_group_row = connection.execute(
+                "SELECT COUNT(DISTINCT group_id) AS cnt FROM semantic_documents WHERE project_id=? AND source='speech' AND group_id <> ''",
+                (project_id,),
+            ).fetchone()
         sources = {str(row["source"]): int(row["count"] or 0) for row in rows}
         vectors = sum(int(row["vectors"] or 0) for row in rows)
+        speech_groups = int(speech_group_row["cnt"] or 0) if speech_group_row is not None else 0
         return {
             "contract": SEMANTIC_STORE_CONTRACT,
             "documents": sum(sources.values()),
             "vectors": vectors,
             "sources": sources,
+            "speech_groups": speech_groups,
             "fts": bool(self._fts_token or self._fts_trigram),
             "trigram": bool(self._fts_trigram),
             "device_local": True,

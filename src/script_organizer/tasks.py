@@ -644,7 +644,7 @@ class TaskManager(_impl.TaskManager):
                     self._queue_post_sync_analysis(project_id, config, task)
                     self._queue_slate_ocr(project_id, config)
             elif task_type == "align_recordings":
-                with self._resource(config, task, "sync", "sync", "独立录音对齐"):
+                with self._resource(config, task, "sync", "sync", "同期录音对轨"):
                     result = _impl.run_recording_alignment_only(
                         config,
                         self._task_message_reporter(config, task_id),
@@ -656,6 +656,7 @@ class TaskManager(_impl.TaskManager):
                         cancel_requested=lambda: self._cancel_requested(config, task_id),
                         workspace_id=self.workspace_id,
                         project_id=project_id,
+                        sync_task_id=task_id,
                     )
             elif task_type == "incremental_analyze":
                 affected = set(str(value) for value in task.get("affected_group_ids", []) if value)
@@ -716,7 +717,11 @@ class TaskManager(_impl.TaskManager):
                 if result.get("cancelled"):
                     self._update(config, task_id, status="cancelled", stage="cancelled", result=result, message="任务已取消")
                     return
-                if result.get("transcribed") and _impl._analysis_inputs_available(config):
+                if result.get("scope") == "project_takes":
+                    # Project-wide dialogue transcription updates TranscriptStore and speech semantic index
+                    # directly so users can search dialogue -> Takes even without an imported script.
+                    pass
+                elif result.get("transcribed") and _impl._analysis_inputs_available(config):
                     affected = set(str(value) for value in task.get("affected_group_ids", []) if value)
                     with self._resource(config, task, self._asr_resource(config), "analysis", "MLX/ASR"):
                         result["analysis"] = _run_analysis(
@@ -767,24 +772,16 @@ class TaskManager(_impl.TaskManager):
             else:
                 raise ValueError(f"不支持的任务类型: {task_type}")
 
-            if task_type in {"multicam_sync", "prepare_project"} and config.is_media_directory:
+            if task_type in {"multicam_sync", "prepare_project", "align_recordings"} and config.is_media_directory:
                 from .sync_timeline_runtime import cache_previous_sync_timeline
 
                 cache_previous_sync_timeline(config, project_id, [{
                     **task, "status": "completed", "stage": "completed", "message": "任务完成",
                 }])
             self._persist_project_summary(project_id, config, task_type, result)
-            completion_message = "任务完成"
-            if task_type == "align_recordings" and isinstance(result, dict):
-                found = int(result.get("candidates_found", 0) or 0)
-                aligned_files = int(result.get("aligned_files", result.get("placed_count", 0)) or 0)
-                placed = int(result.get("placed_count", 0) or 0)
-                completion_message = (
-                    f"独立录音对齐完成：发现 {found} 条，自动对齐 {aligned_files} 条（共 {placed} 段上轨）。"
-                    if found
-                    else "已扫描全部已登记目录，未发现可用独立 WAV 录音。"
-                )
-            self._update(config, task_id, status="completed", stage="completed", result=result, message=completion_message)
+            self._update(config, task_id, status="completed", stage="completed", result=result, message="任务完成")
+            if task_type == "multicam_sync" and config.is_media_directory:
+                self._maybe_schedule_post_sync_background(project_id, task_id)
         except ResourceCancelled as error:
             message = str(error).strip() or "任务已取消"
             self._update(config, task_id, status="cancelled", stage="cancelled", message=message)
@@ -864,6 +861,37 @@ class TaskManager(_impl.TaskManager):
             result["identity"] = self._identity_after_analysis(config, task)
         self._update(config, task_id, progress={"done": 3, "total": 3}, message="项目整理阶段完成")
         return result
+
+    def _maybe_schedule_post_sync_background(self, project_id: str, sync_task_id: str) -> None:
+        """Schedule opt-in background enrichment after sync master delivery is already complete."""
+        from .device_runtime_settings import load_runtime_settings
+
+        try:
+            settings = load_runtime_settings()
+        except Exception:
+            return
+        if settings.get("auto_transcribe_after_sync"):
+            try:
+                self.submit(
+                    project_id,
+                    "transcribe",
+                    targets={"scope": "project_takes"},
+                    idempotency_key=f"post-sync-transcribe:{sync_task_id}",
+                    actor="system",
+                )
+            except Exception:
+                pass
+        elif settings.get("local_vision_enabled"):
+            try:
+                self.submit(
+                    project_id,
+                    "evidence_extract",
+                    targets={"local_visual": True},
+                    idempotency_key=f"post-sync-local-visual:{sync_task_id}",
+                    actor="system",
+                )
+            except Exception:
+                pass
 
     def _transcribe(self, config, task: dict[str, Any]) -> dict[str, Any]:
         with self._resource(config, task, self._asr_resource(config), "asr", "MLX/ASR"):

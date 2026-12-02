@@ -51,6 +51,7 @@ export interface RuntimeKindStatus {
 export interface ProjectTask { task_id?: string; status?: string; type?: string; scope?: string; [key: string]: unknown }
 export interface LocalRuntimePayload {
   contract: "local_runtime.v1" | string;
+  auto_transcribe_after_sync?: boolean;
   local_vision_enabled: boolean;
   local_vision_model: string;
   face_identity_enabled: boolean;
@@ -63,7 +64,7 @@ export interface LocalRuntimePayload {
   device_task?: ProjectTask;
 }
 export type LocalRuntimeAction =
-  | { action: "set"; local_vision_enabled?: boolean; local_vision_model?: string; face_identity_enabled?: boolean; speaker_identity_enabled?: boolean }
+  | { action: "set"; auto_transcribe_after_sync?: boolean; local_vision_enabled?: boolean; local_vision_model?: string; face_identity_enabled?: boolean; speaker_identity_enabled?: boolean }
   | { action: "prepare" }
   | { action: "prepare_identity"; kind: "face" | "speaker" }
   | { action: "stop" };
@@ -326,25 +327,49 @@ export class DesktopClient {
       }),
     });
   }
-  alignRecordings(projectId: string): Promise<ProjectTask> {
-    const value = projectId.trim();
-    if (!value) throw new HostConnectionError("独立录音对齐需要 project_id");
-    return requestJson(this.baseUrl, `${projectPath(value)}/tasks`, {
-      method: "POST",
-      body: JSON.stringify({
-        type: "align_recordings",
-        targets: {},
-        actor: "desktop-v2",
-        idempotency_key: `desktop-v2:align_recordings:${value}:${Date.now()}`,
-      }),
-    });
-  }
   prepareProject(projectId: string): Promise<ProjectTask> {
     return requestJson(this.baseUrl, `${projectPath(projectId)}/tasks`, { method: "POST", body: JSON.stringify({ type: "prepare_project", targets: {}, actor: "desktop-v2", idempotency_key: `desktop-v2:prepare:${projectId}` }) });
   }
   /** Lightweight read: the backend never starts inference on this GET. */
   slateCandidates(projectId: string): Promise<SlateCandidateState> {
     return requestJson(this.baseUrl, `${projectPath(projectId)}/slate-candidates`);
+  }
+  /** Pick a local directory via host native dialog (local-only). */
+  pickDirectory(): Promise<{ path: string }> {
+    return requestJson(this.baseUrl, "/api/v1/path-picker", {
+      method: "POST",
+      body: JSON.stringify({ kind: "directory" }),
+    });
+  }
+  /** Attach a local photo folder, photo batch, or PDF to a project and start durable slate_ocr. */
+  attachSlateSource(
+    projectId: string,
+    payload: {
+      source_dir?: string;
+      images?: Array<{ name: string; data_url: string }>;
+      pdf_base64?: string;
+      filename?: string;
+      auto_start?: boolean;
+    },
+  ): Promise<{
+    contract: string;
+    project_id: string;
+    kind: string;
+    slate_attached: boolean;
+    slate_name: string;
+    pages_total: number;
+    task?: ProjectTask;
+  }> {
+    const value = projectId.trim();
+    if (!value) throw new HostConnectionError("附带场记需要 project_id");
+    return requestJson(this.baseUrl, `${projectPath(value)}/slate-source`, {
+      method: "POST",
+      body: JSON.stringify({
+        ...payload,
+        auto_start: payload.auto_start ?? true,
+        actor: "desktop-v2",
+      }),
+    });
   }
   /** Submit the durable, cancellable project-level slate recognition task. */
   submitSlateOcr(projectId: string): Promise<ProjectTask> {

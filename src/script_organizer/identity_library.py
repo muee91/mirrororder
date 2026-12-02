@@ -149,6 +149,10 @@ class IdentityLibrary:
         for row in rows:
             metadata = _json_object(row["metadata_json"])
             identity_id = str(row["identity_id"] or "")
+            obs_count = int(row["observation_count"] or 0)
+            confirmed = bool(metadata.get("human_confirmed"))
+            if obs_count == 0 and not confirmed and bool(metadata.get("auto_cluster")):
+                continue
             observations = observations_by_identity.get(identity_id, [])
             cover_crop_path = str(metadata.get("cover_crop_path", "") or "").strip()
             example = self._example_from_observations(observations, cover_crop_path=cover_crop_path)
@@ -159,11 +163,11 @@ class IdentityLibrary:
                     "kind": str(row["kind"]),
                     "label": str(row["label"] or ""),
                     "role_name": str(row["role_name"] or ""),
-                    "observation_count": int(row["observation_count"] or 0),
+                    "observation_count": obs_count,
                     "take_count": int(row["take_count"] or 0),
                     "average_confidence": float(row["average_confidence"] or 0),
                     "example_group_id": str(row["example_group_id"] or ""),
-                    "confirmed": bool(metadata.get("human_confirmed")),
+                    "confirmed": confirmed,
                     "disposition": str(metadata.get("disposition", "active") or "active"),
                     "created_at": str(row["created_at"] or ""),
                     "updated_at": str(row["updated_at"] or ""),
@@ -375,6 +379,7 @@ class IdentityLibrary:
         role_name: str,
         disposition: str | None = None,
         merge_same_role: bool = False,
+        confirmed: bool | None = None,
     ) -> dict[str, Any]:
         identity_id = str(identity_id or "").strip()
         if not identity_id:
@@ -397,11 +402,14 @@ class IdentityLibrary:
                 raise KeyError(identity_id)
             kind = str(row["kind"] or "")
             metadata = _json_object(row["metadata_json"])
-            next_disp = disposition or str(metadata.get("disposition", "active") or "active")
-            if next_disp == "extra" and not role_name:
+            unconfirm = confirmed is False
+            next_disp = "active" if unconfirm else (disposition or str(metadata.get("disposition", "active") or "active"))
+            if unconfirm:
+                role_name = ""
+            elif next_disp == "extra" and not role_name:
                 role_name = "群演"
 
-            if merge_same_role and next_disp == "active" and role_name:
+            if not unconfirm and merge_same_role and next_disp == "active" and role_name:
                 existing_rows = connection.execute(
                     """
                     SELECT identity_id, label, role_name, metadata_json
@@ -424,7 +432,8 @@ class IdentityLibrary:
                     merge_target_id = str(target_row["identity_id"])
 
             if merge_target_id is None:
-                metadata["human_confirmed"] = True
+                metadata.pop("auto_cluster", None)
+                metadata["human_confirmed"] = not unconfirm
                 metadata["human_updated_at"] = _now()
                 metadata["disposition"] = next_disp
                 connection.execute(
@@ -475,6 +484,7 @@ class IdentityLibrary:
         *,
         disposition: str,
         role_name: str = "",
+        confirmed: bool | None = None,
     ) -> list[dict[str, Any]]:
         if disposition not in {"active", "extra", "ignored"}:
             raise ValueError("disposition 必须是 active、extra 或 ignored")
@@ -493,11 +503,19 @@ class IdentityLibrary:
                 if row is None:
                     continue
                 metadata = _json_object(row["metadata_json"])
-                metadata["human_confirmed"] = True
+                existing_role = str(row["role_name"] or "").strip()
+                unconfirm = confirmed is False or (
+                    confirmed is None
+                    and disposition == "active"
+                    and not clean_role
+                    and existing_role in {"", "群演"}
+                )
+                metadata.pop("auto_cluster", None)
+                metadata["human_confirmed"] = not unconfirm
                 metadata["human_updated_at"] = now
-                metadata["disposition"] = disposition
-                next_role = clean_role or (
-                    "群演" if disposition == "extra" else str(row["role_name"] or "")
+                metadata["disposition"] = "active" if unconfirm else disposition
+                next_role = "" if unconfirm else (
+                    clean_role or ("群演" if disposition == "extra" else existing_role)
                 )
                 connection.execute(
                     """

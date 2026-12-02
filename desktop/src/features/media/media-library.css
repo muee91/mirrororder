@@ -66,22 +66,46 @@ html[data-mirrororder-theme="light"] .media-library-relink.is-warning {
 .media-library-more-menu > summary::-webkit-details-marker { display: none; }
 .media-library-more-popover {
   position: absolute;
-  z-index: 24;
-  inset: calc(100% + 4px) 0 auto auto;
+  z-index: 40;
+  inset: calc(100% + 6px) 0 auto auto;
   display: grid;
-  min-width: 156px;
-  gap: 4px;
-  padding: 6px;
+  min-width: 164px;
+  gap: 2px;
+  padding: 5px;
   border: 1px solid var(--mo-border-default, #303a44);
-  border-radius: 8px;
+  border-radius: 10px;
   background: var(--mo-surface-elevated, #151b22);
   box-shadow: var(--mo-shadow-float, 0 16px 36px rgba(0, 0, 0, .45));
 }
-.media-library-more-popover button {
+.media-library-more-popover button,
+html[data-mirrororder-theme] .media-library-more-popover button {
+  display: flex;
+  align-items: center;
   justify-content: flex-start;
   width: 100%;
   min-height: 30px;
-  font-size: 11px;
+  padding: 5px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--mo-text-primary);
+  box-shadow: none;
+  font-size: 12px;
+  font-weight: 450;
+  text-align: left;
+  white-space: nowrap;
+}
+.media-library-more-popover button:hover:not(:disabled),
+html[data-mirrororder-theme] .media-library-more-popover button:hover:not(:disabled) {
+  border: 0;
+  background: var(--mo-surface-hover);
+  color: var(--mo-text-primary);
+}
+.media-library-more-popover button:disabled,
+html[data-mirrororder-theme] .media-library-more-popover button:disabled {
+  border: 0;
+  background: transparent;
+  opacity: .42;
 }
 .media-library-toolbar > input {
   width: 100%;

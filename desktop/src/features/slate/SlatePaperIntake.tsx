@@ -26,6 +26,13 @@ interface Props {
   recognition?: SlateCandidateState | null;
   recognitionBusy?: boolean;
   onStartRecognition?: () => void;
+  onAttachSlateSource?: (payload: {
+    source_dir?: string;
+    images?: Array<{ name: string; data_url: string }>;
+    pdf_base64?: string;
+    filename?: string;
+  }) => Promise<void>;
+  onPickSlateDirectory?: () => Promise<void>;
 }
 
 const STATUS_LABELS: Record<PaperVlmCandidate['status'], string> = {
@@ -47,6 +54,8 @@ export function SlatePaperIntake({
   recognition,
   recognitionBusy = false,
   onStartRecognition,
+  onAttachSlateSource,
+  onPickSlateDirectory,
 }: Props) {
   const client = useMemo(() => new PaperIntakeClient(baseUrl), [baseUrl]);
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
@@ -152,6 +161,67 @@ export function SlatePaperIntake({
     } else {
       setNotice(result.warning || '未从场记文件识别到结构化场记行，请人工录入或换清晰文件重试。');
     }
+  }
+
+  async function readFileAsDataUrl(file: File): Promise<string> {
+    return await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error(`读取文件失败：${file.name}`));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function extractFiles(fileList: FileList | File[]) {
+    if (lock.current) return;
+    const files = Array.from(fileList).filter((file) => !file.name.startsWith('.') && !file.name.startsWith('._'));
+    if (!files.length) return;
+    const first = files[0];
+    const isPdf = files.length === 1 && (first.type === 'application/pdf' || first.name.toLowerCase().endsWith('.pdf'));
+
+    // Multiple photos or a PDF with project attach handler -> durable background page-by-page OCR
+    if (onAttachSlateSource && (files.length > 1 || isPdf)) {
+      if (isPdf && first.size > 20 * 1024 * 1024) {
+        setError('PDF 超过 20 MB 大小上限，请压缩后再识别。');
+        return;
+      }
+      if (!isPdf && files.length > 60) {
+        setError('单次最多批量导入 60 张场记照片。');
+        return;
+      }
+      lock.current = true;
+      setBusy(true);
+      setError('');
+      setNotice(isPdf ? '正在保存场记 PDF 并启动后台逐页识别…' : `正在整理 ${files.length} 张场记照片并启动后台逐页识别…`);
+      try {
+        if (isPdf) {
+          const dataUrl = await readFileAsDataUrl(first);
+          await onAttachSlateSource({ pdf_base64: dataUrl, filename: first.name });
+        } else {
+          const sorted = [...files].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true }));
+          const images: Array<{ name: string; data_url: string }> = [];
+          for (const img of sorted) {
+            if (img.size > 8 * 1024 * 1024) {
+              throw new Error(`图片 ${img.name} 超过 8 MB 上限，请改用「选择场记照片文件夹」导入。`);
+            }
+            images.push({ name: img.name, data_url: await readFileAsDataUrl(img) });
+          }
+          await onAttachSlateSource({ images });
+        }
+        if (mounted.current) {
+          setNotice('已附带场记并启动后台逐页识别，可关闭窗口在状态中心查看进度。');
+        }
+      } catch (e) {
+        if (mounted.current) setError(String(e instanceof Error ? e.message : e));
+      } finally {
+        lock.current = false;
+        if (mounted.current) setBusy(false);
+        if (photoInputRef.current) photoInputRef.current.value = '';
+      }
+      return;
+    }
+
+    await extractPhoto(first);
   }
 
   async function extractPhoto(file: File) {
@@ -282,10 +352,27 @@ export function SlatePaperIntake({
           <section className="paper-photo-hero" aria-label="照片场记导入">
             <div className="paper-photo-copy">
               <h2>上传场记 PDF 或照片</h2>
-              <p>支持片场场记 PDF（文字版或扫描版）与手写照片。AI 提取集·场·镜·次与备注后先在此核对，确认后填入未保存草稿（不会自动保存）。</p>
+              <p>支持片场场记 PDF（文字版或扫描版）、单张照片或整批多张手写照片。多页会自动进入后台逐页识别，提取后先在此核对，确认后填入未保存草稿（不会自动保存）。</p>
             </div>
-            <input ref={photoInputRef} type="file" accept=".pdf,application/pdf,image/jpeg,image/png,image/webp" hidden onChange={(event) => { const file = event.target.files?.[0]; if (file) void extractPhoto(file); }} />
-            <button type="button" className="paper-photo-upload" disabled={busy} onClick={() => photoInputRef.current?.click()}>选择场记 PDF / 照片（AI 提取）</button>
+            <input ref={photoInputRef} type="file" accept=".pdf,application/pdf,image/jpeg,image/png,image/webp" multiple hidden onChange={(event) => { const list = event.target.files; if (list && list.length) void extractFiles(list); }} />
+            <div className="paper-photo-actions">
+              <button type="button" className="paper-photo-upload" disabled={busy || recognitionBusy} onClick={() => photoInputRef.current?.click()}>选择场记 PDF / 照片（AI 提取）</button>
+              {onPickSlateDirectory ? (
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={busy || recognitionBusy}
+                  onClick={() => {
+                    setError('');
+                    void onPickSlateDirectory().catch((e) => {
+                      if (mounted.current) setError(String(e instanceof Error ? e.message : e));
+                    });
+                  }}
+                >
+                  选择场记照片文件夹
+                </button>
+              ) : null}
+            </div>
           </section>
 
           {recognition?.slate_attached ? (

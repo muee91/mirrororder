@@ -710,10 +710,10 @@ def install_media_inventory_task_runtime() -> None:
                 result=result,
                 message=f"素材扫描完成 · {result['files_seen']} 个文件",
             )
-            # When the user adds a new local directory (e.g. a sibling WAV folder)
-            # to an already-synced media-directory project, automatically queue
-            # standalone recording alignment so recordings integrate seamlessly
-            # without requiring a separate patch button on the Sync page.
+            # When the user adds a new local directory to an already-synced
+            # media-directory project, automatically queue unified multicam_sync.
+            # run_multicam_sync reuses the synced video master when only audio
+            # files were added, so there is only one sync workflow end to end.
             if getattr(config, "is_media_directory", False):
                 report = _read_json(Path(config.output_dir) / "sync" / "sync_report.json")
                 if str(report.get("status", "")) == "completed":
@@ -722,18 +722,18 @@ def install_media_inventory_task_runtime() -> None:
                     refreshed_config = manager.project_loader(project_id)
                     unscanned = _unscanned_root_names(refreshed_config, report)
                     if unscanned:
-                        already_aligning = any(
-                            str(row.get("type", "")) == "align_recordings"
+                        already_syncing = any(
+                            str(row.get("type", "")) in {"multicam_sync", "align_recordings"}
                             and str(row.get("status", "")) in {"queued", "running"}
                             for row in manager.list(project_id)
                         )
-                        if not already_aligning:
+                        if not already_syncing:
                             try:
                                 manager.submit(
                                     project_id,
-                                    "align_recordings",
+                                    "multicam_sync",
                                     {},
-                                    idempotency_key=f"auto-align-recordings:{project_id}:{','.join(unscanned)}:{task_id}",
+                                    idempotency_key=f"auto-sync-roots:{project_id}:{','.join(unscanned)}:{task_id}",
                                     actor="system",
                                 )
                             except Exception:

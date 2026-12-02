@@ -50,7 +50,10 @@ def _discoverable(name: str) -> bool:
 
 def _kind_importable(kind: str) -> bool:
     if kind == "face":
-        return _importable("cv2", ("FaceDetectorYN", "dnn"))
+        return _importable("cv2", ("FaceDetectorYN", "dnn")) and _importable(
+            "onnxruntime",
+            ("InferenceSession",),
+        )
     if kind == "speaker":
         return _importable(
             "sherpa_onnx",
@@ -107,8 +110,10 @@ class IdentityRuntime(_IdentityRuntimeV2):
         """Full runtime validation used by explicit preparation."""
         numpy_ready = _importable("numpy")
         if kind == "face":
-            runtime_ready = _kind_importable("face")
-            modules = {"numpy": numpy_ready, "cv2": runtime_ready}
+            cv2_ready = _importable("cv2", ("FaceDetectorYN", "dnn"))
+            ort_ready = _importable("onnxruntime", ("InferenceSession",))
+            runtime_ready = cv2_ready and ort_ready
+            modules = {"numpy": numpy_ready, "cv2": cv2_ready, "onnxruntime": ort_ready}
             commands: dict[str, bool] = {}
             base_ready = numpy_ready
         elif kind == "speaker":
@@ -132,8 +137,10 @@ class IdentityRuntime(_IdentityRuntimeV2):
         """Read-only dependency projection without importing native modules."""
         numpy_ready = _discoverable("numpy")
         if kind == "face":
-            runtime_ready = _discoverable("cv2")
-            modules = {"numpy": numpy_ready, "cv2": runtime_ready}
+            cv2_ready = _discoverable("cv2")
+            ort_ready = _discoverable("onnxruntime")
+            runtime_ready = cv2_ready and ort_ready
+            modules = {"numpy": numpy_ready, "cv2": cv2_ready, "onnxruntime": ort_ready}
             commands: dict[str, bool] = {}
             base_ready = numpy_ready
         elif kind == "speaker":
@@ -221,7 +228,15 @@ class IdentityRuntime(_IdentityRuntimeV2):
     @classmethod
     def _packages(cls, kind: str) -> tuple[str, list[str]]:
         if kind == "face":
-            return "cv2", ["opencv-python==4.14.0.94"]
+            # ONNX Runtime is required for SCRFD-10G (det_10g.onnx): OpenCV cv2.dnn
+            # silently mis-evaluates SCRFD's dynamic FPN and misses ~95% of faces.
+            return "cv2", [
+                "opencv-python==4.14.0.94",
+                "onnxruntime==1.25.1",
+                "flatbuffers==25.2.10",
+                "packaging==25.0",
+                "protobuf==6.31.1",
+            ]
         if kind == "speaker":
             return "sherpa_onnx", [
                 "sherpa-onnx==1.13.5",
@@ -297,6 +312,8 @@ class IdentityRuntime(_IdentityRuntimeV2):
         importlib.invalidate_caches()
         # A failed native import can leave a partial module in sys.modules.
         sys.modules.pop(module_name, None)
+        if kind == "face":
+            sys.modules.pop("onnxruntime", None)
         if not _kind_importable(kind):
             raise RuntimeError(
                 f"{', '.join(packages)} 已安装，但模块 {module_name} 的本地推理 API 无法加载"

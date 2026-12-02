@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import csv
 import os
 import xml.etree.ElementTree as ET
 from fractions import Fraction
@@ -115,20 +116,33 @@ def _collect_valid_entries(
 
 
 def _assign_negative_lanes(entries: list[dict[str, Any]]) -> list[tuple[int, dict[str, Any]]]:
-    """把各条原录音按时间不重叠打包到 -1, -2, ... 负 lane。"""
-    lane_ends: list[int] = []
+    """把各条音频按设备轨名归组分配到 -1, -2, ... 负 lane，保持同设备始终在同一轨。"""
+    track_order: list[str] = []
+    by_track: dict[str, list[dict[str, Any]]] = {}
+    for item in entries:
+        tname = str(item.get("track") or "原录音_1")
+        if tname not in by_track:
+            track_order.append(tname)
+            by_track[tname] = []
+        by_track[tname].append(item)
+
     assigned: list[tuple[int, dict[str, Any]]] = []
-    for item in sorted(entries, key=lambda row: (row["at"], row["frames"], row["media_id"])):
-        placed_lane: int | None = None
-        for idx, end_frame in enumerate(lane_ends):
-            if item["at"] >= end_frame:
-                lane_ends[idx] = item["at"] + item["frames"]
-                placed_lane = -(idx + 1)
-                break
-        if placed_lane is None:
-            lane_ends.append(item["at"] + item["frames"])
-            placed_lane = -len(lane_ends)
-        assigned.append((placed_lane, item))
+    next_lane_num = 1
+    for tname in track_order:
+        sub_lanes: list[tuple[int, int]] = []  # (lane_num, end_frame)
+        for item in sorted(by_track[tname], key=lambda row: (row["at"], row["frames"], row["media_id"])):
+            placed_lane: int | None = None
+            for idx, (lane_num, end_frame) in enumerate(sub_lanes):
+                if item["at"] >= end_frame:
+                    sub_lanes[idx] = (lane_num, item["at"] + item["frames"])
+                    placed_lane = -lane_num
+                    break
+            if placed_lane is None:
+                lane_num = next_lane_num
+                next_lane_num += 1
+                sub_lanes.append((lane_num, item["at"] + item["frames"]))
+                placed_lane = -lane_num
+            assigned.append((placed_lane, item))
     return assigned
 
 
@@ -222,8 +236,10 @@ def _inject_fcpxml(
         resources.insert(asset_insert_idx, asset)
         asset_insert_idx += 1
 
-    # 按不重叠打包后的负 lane 写入 <asset-clip>
+    # 按设备轨打包后的负 lane 写入 <asset-clip>
     for lane, item in _assign_negative_lanes(entries):
+        tname = str(item.get("track") or "")
+        role_sub = tname if tname and not tname.startswith("原录音") else "Recorder"
         clip = ET.Element(
             "asset-clip",
             {
@@ -234,7 +250,7 @@ def _inject_fcpxml(
                 "duration": f"{item['frames'] * frame_ticks}/{frame_den}s",
                 "start": f"{item['source'] * frame_ticks}/{frame_den}s",
                 "tcFormat": "NDF",
-                "audioRole": "dialogue.Recorder",
+                "audioRole": f"dialogue.{role_sub}",
             },
         )
         target_parent.append(clip)
@@ -347,4 +363,211 @@ def embed_aligned_recordings_in_deliveries(
     }
 
 
-__all__ = ["embed_aligned_recordings_in_deliveries"]
+AUDIT_CSV_FILENAME = "录音复核.csv"
+
+
+def _audit_status_and_note(
+    *,
+    placed: bool,
+    ev: dict[str, Any],
+    inv_row: dict[str, Any],
+    name_by_id: dict[str, str],
+) -> tuple[str, str, str]:
+    """Return ``(category_key, chinese_status, chinese_note)`` for one recording."""
+    wf = ev.get("waveform") if isinstance(ev.get("waveform"), dict) else {}
+    basis = str(wf.get("alignment_basis") or ev.get("alignment_basis") or "")
+    reason = str(ev.get("reason") or wf.get("reason") or "")
+    inv_status = str(inv_row.get("status") or "")
+
+    if placed:
+        if basis == "rod_cross_mic_refined":
+            peers = wf.get("cross_mic_peers") or []
+            peer_txt = "/".join(str(p) for p in peers) if peers else "同期录音"
+            return "cross_mic", "已跨麦波形互证", f"机内麦较弱，已与 {peer_txt} 同期原 WAV 波形互证锁定"
+        if basis == "rod_split_chain_propagated":
+            src_id = str(wf.get("split_chain_source_media_id") or "")
+            src_name = name_by_id.get(src_id, "")
+            note = f"连续分卷按采样时长从 {src_name} 接力锁定" if src_name else "连续分卷按相邻波形锁定卷采样时长接力定位"
+            return "split_chain", "已按分卷时钟锁定", note
+        if basis == "rod_clock_propagated":
+            anchors = wf.get("rod_anchors")
+            note = f"弱声/环境音，按同设备刚杆时钟模型补全（{anchors}锚点）" if anchors else "弱声/环境音，按同设备刚杆时钟模型补全"
+            return "clock_propagated", "已按设备时钟补全", note
+        cams = wf.get("cameras") or []
+        cam_txt = "、".join(str(c) for c in cams) if cams else ""
+        if basis == "rod_anchor_verified":
+            note = f"刚杆锚点波形校验通过（机位 {cam_txt}）" if cam_txt else "刚杆锚点波形校验通过"
+        elif basis == "rod_waveform_refined":
+            note = f"刚杆窄窗波形精锁（机位 {cam_txt}）" if cam_txt else "刚杆窄窗波形精锁"
+        else:
+            note = f"波形校验通过（机位 {cam_txt}）" if cam_txt else "波形校验通过"
+        return "waveform_verified", "已波形精锁", note
+
+    if reason == "empty_audio_file" or inv_status == "invalid_or_empty_audio":
+        return "empty_audio", "未上轨-空文件无采样", "物理文件 0 字节或仅含文件头，无有效音频采样"
+    if reason == "unsupported_or_unreadable_audio" or inv_status == "unsupported_or_unreadable_audio":
+        return "unreadable", "未上轨-文件无法读取", "音频文件损坏或格式不支持解码"
+    if reason in {"outside_active_camera_coverage", "original_range_outside_master"} or basis in {
+        "rod_outside_camera_coverage",
+        "rod_split_chain_outside_camera",
+    }:
+        src_id = str(ev.get("split_chain_source_media_id") or wf.get("split_chain_source_media_id") or "")
+        src_name = name_by_id.get(src_id, "")
+        if basis == "rod_split_chain_outside_camera" and src_name:
+            return "outside_camera", "未上轨-无机位画面", f"由连续分卷 {src_name} 确认全段无任何机位开机"
+        if reason == "original_range_outside_master":
+            return "outside_camera", "未上轨-无机位画面", "录制时段早于开拍或晚于收工，无对应机位画面"
+        return "outside_camera", "未上轨-无机位画面", "该录音时段无任何机位开机画面，已自动跳过"
+    if reason == "duration_channel_or_budget_unsupported":
+        return "unresolved", "未上轨-时长或声道超限", "音频时长过短/超限或声道数不受支持"
+    return "unresolved", "未上轨-波形证据不足", f"未达到自动上轨置信度（{reason or 'unverified'}）"
+
+
+def write_recording_audit_csv(
+    output_dir: Path,
+    *,
+    alignment: dict[str, Any] | None,
+    inventory: dict[str, Any] | None,
+    fps: float | None = None,
+    filename: str = AUDIT_CSV_FILENAME,
+) -> dict[str, Any] | None:
+    """Write a human-readable ``录音复核.csv`` next to synced NLE deliverables (zero host paths)."""
+    inv_rows = [
+        row
+        for row in ((inventory or {}).get("candidates") or [])
+        if isinstance(row, dict) and row.get("media_id")
+    ]
+    placements = [
+        row
+        for row in ((alignment or {}).get("placements") or [])
+        if isinstance(row, dict) and row.get("media_id")
+    ]
+    evidence_rows = [
+        row
+        for row in ((alignment or {}).get("evidence") or [])
+        if isinstance(row, dict) and row.get("media_id")
+    ]
+    if not inv_rows and not placements and not evidence_rows:
+        return None
+
+    inv_by_id = {str(row["media_id"]): row for row in inv_rows}
+    ev_by_id = {str(row["media_id"]): row for row in evidence_rows}
+    placements_by_id: dict[str, list[dict[str, Any]]] = {}
+    for p in placements:
+        placements_by_id.setdefault(str(p["media_id"]), []).append(p)
+
+    all_ids = sorted(set(inv_by_id) | set(ev_by_id) | set(placements_by_id))
+    name_by_id: dict[str, str] = {}
+    for mid in all_ids:
+        inv_r = inv_by_id.get(mid, {})
+        ev_r = ev_by_id.get(mid, {})
+        pl_list = placements_by_id.get(mid) or []
+        raw_name = (
+            str(inv_r.get("name") or "")
+            or str(ev_r.get("name") or "")
+            or (str(pl_list[0].get("name") or "") if pl_list else "")
+            or mid
+        )
+        name_by_id[mid] = Path(raw_name).name
+
+    from ..recording_rigid_rod import infer_recording_device
+
+    counts = {
+        "total_files": 0,
+        "placed_files": 0,
+        "waveform_verified_files": 0,
+        "cross_mic_files": 0,
+        "split_chain_files": 0,
+        "clock_propagated_files": 0,
+        "outside_camera_files": 0,
+        "empty_audio_files": 0,
+        "unreadable_files": 0,
+        "unresolved_files": 0,
+    }
+    csv_rows: list[dict[str, str]] = []
+    for mid in all_ids:
+        inv_r = inv_by_id.get(mid, {})
+        ev_r = ev_by_id.get(mid, {})
+        pl_list = placements_by_id.get(mid) or []
+        wf = ev_r.get("waveform") if isinstance(ev_r.get("waveform"), dict) else {}
+        fname = name_by_id[mid]
+        track = (
+            str(pl_list[0].get("track") or "")
+            if pl_list
+            else str(ev_r.get("device") or wf.get("device") or infer_recording_device(inv_r, Path(fname)) or "")
+        )
+        day = str(ev_r.get("day") or wf.get("day") or "")
+        placed = bool(pl_list)
+        cat, zh_status, zh_note = _audit_status_and_note(
+            placed=placed, ev=ev_r, inv_row=inv_r, name_by_id=name_by_id
+        )
+        counts["total_files"] += 1
+        if placed:
+            counts["placed_files"] += 1
+        counts[f"{cat}_files"] = counts.get(f"{cat}_files", 0) + 1
+
+        sr = int(inv_r.get("sample_rate") or 0)
+        sc = int(inv_r.get("sample_count") or 0)
+        dur_str = f"{sc / sr:.2f}" if (sr > 0 and sc > 0) else ("0.00" if cat == "empty_audio" else "")
+
+        first_at_s = ""
+        if pl_list and fps and fps > 0:
+            min_at = min(int(p.get("at", 0)) for p in pl_list)
+            first_at_s = f"{min_at / fps:.2f}"
+
+        conf_val = wf.get("confidence")
+        conf_str = f"{float(conf_val):.1f}" if isinstance(conf_val, (int, float)) and float(conf_val) > 0 else ""
+        res_ms = wf.get("rod_residual_ms")
+        res_str = f"{float(res_ms):+.1f}" if isinstance(res_ms, (int, float)) else ""
+
+        csv_rows.append(
+            {
+                "文件名": fname,
+                "设备轨": track,
+                "复核状态": zh_status,
+                "拍摄日": day,
+                "上轨段数": str(len(pl_list)),
+                "首次入点(秒)": first_at_s,
+                "录音时长(秒)": dur_str,
+                "波形置信度": conf_str,
+                "时钟残差(ms)": res_str,
+                "说明": zh_note,
+            }
+        )
+
+    csv_rows.sort(key=lambda r: (r["设备轨"], r["文件名"]))
+    fieldnames = [
+        "文件名",
+        "设备轨",
+        "复核状态",
+        "拍摄日",
+        "上轨段数",
+        "首次入点(秒)",
+        "录音时长(秒)",
+        "波形置信度",
+        "时钟残差(ms)",
+        "说明",
+    ]
+    output_dir.mkdir(parents=True, exist_ok=True)
+    target = output_dir / filename
+    tmp = output_dir / f".{filename}.tmp.{os.getpid()}"
+    try:
+        with tmp.open("w", encoding="utf-8-sig", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(csv_rows)
+        os.replace(tmp, target)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    return {"filename": filename, **counts}
+
+
+__all__ = [
+    "AUDIT_CSV_FILENAME",
+    "embed_aligned_recordings_in_deliveries",
+    "write_recording_audit_csv",
+]

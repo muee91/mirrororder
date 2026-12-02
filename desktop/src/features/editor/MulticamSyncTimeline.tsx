@@ -1,8 +1,10 @@
 import { isTauri } from "@tauri-apps/api/core";
 import { useEffect, useMemo, useState } from "react";
-import { DesktopClient, type MediaBindingSummary } from "../../api/desktop";
+import { DesktopClient, type LocalRuntimePayload, type MediaBindingSummary } from "../../api/desktop";
+import { errorMessage } from "../../api/host";
 import { PlatformClient } from "../../api/platform";
 import { syncRecordingStatusLabel, type MulticamSyncTimeline as SyncTimeline } from "../../api/syncTimeline";
+import { ProjectTaskClient, canCancelTask, type ProjectTaskRecord } from "../../api/tasks";
 import { SyncInspectionWorkbench } from "./SyncInspectionWorkbench";
 import "./multicam-sync-timeline.css";
 
@@ -12,6 +14,8 @@ interface Props {
   onMulticamSync?: () => void;
   onInspect?: () => void;
   onOpenDelivery?: () => void;
+  onOpenTakes?: () => void;
+  onTaskSubmitted?: () => void;
   onRestart?: () => void;
   onRebaseOffsets?: () => void;
   onCancel?: () => void;
@@ -22,8 +26,8 @@ interface Props {
 }
 
 const SYNC_STEPS = [
-  ["确认原始目录", "确认摄影机原片和同期录音可读"],
-  ["计算多机位同步", "将各机位原片放到同一条时间线上"],
+  ["确认原始目录", "确认素材目录中的视频与音频可读"],
+  ["计算多机位同步", "将全部机位视频与音轨对齐到同一条时间线"],
   ["建立媒体索引", "关联原片，供核对与重连使用"],
   ["核对与交付", "对照音画，再打开目标工程"],
 ] as const;
@@ -83,35 +87,116 @@ function liveInventoryVideoCount(message: string | undefined): number | null {
   return Number.isFinite(count) && count > 0 ? count : null;
 }
 
-export function SyncTaskWorkspace({ syncTimeline, baseUrl, onMulticamSync, onInspect, onOpenDelivery, onRestart, onRebaseOffsets, onCancel, onRepair, onOpenStatus, command, submissionError }: Props) {
+export function SyncTaskWorkspace({ syncTimeline, baseUrl, onMulticamSync, onInspect, onOpenDelivery, onOpenTakes, onTaskSubmitted, onRestart, onRebaseOffsets, onCancel, onRepair, onOpenStatus, command, submissionError }: Props) {
   const platform = useMemo(() => new PlatformClient(), []);
+  const desktopClient = useMemo(() => baseUrl ? new DesktopClient(baseUrl) : null, [baseUrl]);
+  const taskClient = useMemo(() => baseUrl ? new ProjectTaskClient(baseUrl) : null, [baseUrl]);
   const [sources, setSources] = useState<MediaBindingSummary | null>(null);
   const [sourcesUnreadable, setSourcesUnreadable] = useState(false);
-  const [alignNotice, setAlignNotice] = useState("");
-  const [alignSubmitting, setAlignSubmitting] = useState(false);
+  const [runtimeSettings, setRuntimeSettings] = useState<LocalRuntimePayload | null>(null);
+  const [runtimeSaving, setRuntimeSaving] = useState(false);
+  const [runtimeNotice, setRuntimeNotice] = useState("");
+  const [transcribeTask, setTranscribeTask] = useState<ProjectTaskRecord | null>(null);
+  const [transcribeBusy, setTranscribeBusy] = useState(false);
   const unscannedRootNames = syncTimeline.unscanned_root_names ?? [];
-
-  async function alignNewRoots(): Promise<void> {
-    if (!baseUrl || alignSubmitting) return;
-    setAlignSubmitting(true);
-    setAlignNotice("");
-    try {
-      await new DesktopClient(baseUrl).alignRecordings(syncTimeline.project_id);
-      setAlignNotice("已提交独立录音对齐任务，不重跑视频同步；可在同步核对的「同期录音」抽屉或状态中心查看进度。");
-    } catch (reason) {
-      setAlignNotice(reason instanceof Error ? reason.message : String(reason));
-    } finally {
-      setAlignSubmitting(false);
-    }
-  }
   useEffect(() => {
-    if (!baseUrl || !syncTimeline.project_id) return;
+    if (!desktopClient || !syncTimeline.project_id) return;
     let active = true;
-    void new DesktopClient(baseUrl).mediaBinding(syncTimeline.project_id).then(({ summary }) => {
+    void desktopClient.mediaBinding(syncTimeline.project_id).then(({ summary }) => {
       if (active) { setSources(summary); setSourcesUnreadable(false); }
     }).catch(() => { if (active) setSourcesUnreadable(true); });
+    void desktopClient.localRuntime().then((payload) => {
+      if (active) setRuntimeSettings(payload);
+    }).catch(() => undefined);
     return () => { active = false; };
-  }, [baseUrl, syncTimeline.project_id, syncTimeline.phase]);
+  }, [desktopClient, syncTimeline.project_id, syncTimeline.phase]);
+  useEffect(() => {
+    if (!taskClient || !syncTimeline.project_id) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof globalThis.setTimeout> | null = null;
+    const poll = () => {
+      void taskClient.list(syncTimeline.project_id).then((tasks) => {
+        if (cancelled) return;
+        const latest = tasks.find((row) => row.type === "transcribe") ?? null;
+        setTranscribeTask(latest);
+        if (latest && canCancelTask(latest)) {
+          timer = globalThis.setTimeout(poll, 2500);
+        }
+      }).catch(() => undefined);
+    };
+    poll();
+    return () => {
+      cancelled = true;
+      if (timer !== null) globalThis.clearTimeout(timer);
+    };
+  }, [taskClient, syncTimeline.project_id, syncTimeline.phase]);
+  const transcribeActive = Boolean(transcribeTask && canCancelTask(transcribeTask));
+  const transcribeDone = typeof transcribeTask?.progress?.done === "number" ? transcribeTask.progress.done : null;
+  const transcribeTotal = typeof transcribeTask?.progress?.total === "number" && transcribeTask.progress.total > 0 ? transcribeTask.progress.total : null;
+
+  async function toggleRuntimeOption(field: "auto_transcribe_after_sync" | "local_vision_enabled" | "identity", checked: boolean): Promise<void> {
+    if (!desktopClient || runtimeSaving) return;
+    setRuntimeSaving(true);
+    setRuntimeNotice("");
+    try {
+      let next: LocalRuntimePayload;
+      if (field === "identity") {
+        next = await desktopClient.updateLocalRuntime({
+          action: "set",
+          face_identity_enabled: checked,
+          speaker_identity_enabled: checked,
+        });
+        if (checked) {
+          next = await desktopClient.updateLocalRuntime({ action: "prepare_identity", kind: "face" });
+          next = await desktopClient.updateLocalRuntime({ action: "prepare_identity", kind: "speaker" });
+        }
+      } else {
+        next = await desktopClient.updateLocalRuntime({ action: "set", [field]: checked });
+        if (field === "local_vision_enabled" && checked) {
+          next = await desktopClient.updateLocalRuntime({ action: "prepare" });
+        }
+      }
+      setRuntimeSettings(next);
+    } catch (error) {
+      setRuntimeNotice(errorMessage(error));
+    } finally {
+      setRuntimeSaving(false);
+    }
+  }
+
+  async function startBackgroundTranscribe(): Promise<void> {
+    if (!taskClient || !syncTimeline.project_id || transcribeBusy || transcribeActive) return;
+    setTranscribeBusy(true);
+    setRuntimeNotice("");
+    try {
+      const created = await taskClient.submit(syncTimeline.project_id, {
+        type: "transcribe",
+        targets: { scope: "project_takes" },
+        idempotencyKey: `desktop:transcribe-takes:${Date.now()}`,
+        actor: "desktop",
+      });
+      setTranscribeTask(created);
+      onTaskSubmitted?.();
+    } catch (error) {
+      setRuntimeNotice(errorMessage(error));
+    } finally {
+      setTranscribeBusy(false);
+    }
+  }
+
+  async function cancelBackgroundTranscribe(): Promise<void> {
+    if (!taskClient || !syncTimeline.project_id || !transcribeTask || !canCancelTask(transcribeTask) || transcribeBusy) return;
+    setTranscribeBusy(true);
+    setRuntimeNotice("");
+    try {
+      const updated = await taskClient.cancel(syncTimeline.project_id, transcribeTask.task_id);
+      setTranscribeTask(updated);
+    } catch (error) {
+      setRuntimeNotice(errorMessage(error));
+    } finally {
+      setTranscribeBusy(false);
+    }
+  }
   const task = syncTimeline.task;
   const phase = syncTimeline.phase;
   const complete = syncTimeline.ready && phase === "completed";
@@ -179,7 +264,7 @@ export function SyncTaskWorkspace({ syncTimeline, baseUrl, onMulticamSync, onIns
           <div>
             <span className="sync-task-state" data-phase={submissionError && !running && !complete ? "failed" : phase} role="status">{phaseLabel}</span>
             <h1>{complete ? "同步母版已就绪" : "同步原始素材"}</h1>
-            <p>{complete ? "可核对机位与同期录音，或直接导出工程。" : "将摄影机原片和同期录音整理到同一条同步母版。"}</p>
+            <p>{complete ? "可核对各机位与音轨，或直接导出工程。" : "将素材目录中的全部视频机位与音频整理到同一条同步母版。"}</p>
           </div>
           <div className="sync-task-actions">
             <button type="button"
@@ -232,15 +317,15 @@ export function SyncTaskWorkspace({ syncTimeline, baseUrl, onMulticamSync, onIns
               <div><dt>原始目录</dt><dd>{sourceRoots}</dd></div>
               <div><dt>视频</dt><dd>{syncTimeline.ready ? footage : preflightVideo}</dd></div>
               <div><dt>机位</dt><dd>{syncTimeline.ready ? cameras : preflightCameras}</dd></div>
-              <div><dt>同期录音</dt><dd data-state={syncTimeline.ready ? recordingStatus.state : undefined}>{syncTimeline.ready ? recordingStatus.label : preflightAudio}</dd></div>
+              <div><dt>音频</dt><dd data-state={syncTimeline.ready ? recordingStatus.state : undefined}>{syncTimeline.ready ? recordingStatus.label : preflightAudio}</dd></div>
             </dl>
             {inaccessible > 0 && <p className="sync-task-warning" role="status">{inaccessible} 个原始目录不可访问，请检查外接硬盘连接或更换目录。</p>}
-            {complete && baseUrl && unscannedRootNames.length > 0 && (
+            {complete && onMulticamSync && unscannedRootNames.length > 0 && (
               <div className="sync-task-sources-footer">
-                <button type="button" disabled={alignSubmitting} onClick={() => void alignNewRoots()}>
-                  {alignSubmitting ? "正在提交录音对齐…" : `对齐新增目录「${unscannedRootNames.join("、")}」的录音`}
+                <button type="button" disabled={Boolean(command) || running} onClick={onMulticamSync}>
+                  {command === "start" ? "正在提交同步…" : `同步新增目录「${unscannedRootNames.join("、")}」`}
                 </button>
-                <small>{alignNotice || "新增目录只扫描并对齐独立 WAV 录音，不重跑视频同步。"}</small>
+                <small>视频机位无变化时会自动复用已同步结果，只补齐新素材。</small>
               </div>
             )}
             {onRepair && (
@@ -266,6 +351,97 @@ export function SyncTaskWorkspace({ syncTimeline, baseUrl, onMulticamSync, onIns
             </ol>
           </section>
         </div>
+
+        {baseUrl ? (
+          <section className="sync-post-enrichment" aria-labelledby="sync-post-enrichment-title">
+            <div className="sync-post-enrichment-head">
+              <div>
+                <h2 id="sync-post-enrichment-title">同步后后台整理</h2>
+                <p>不影响同步母版交付；统一关联「设置 → 本地 AI」，可随时开启或停止。</p>
+              </div>
+              <div className="sync-post-enrichment-actions">
+                {transcribeActive ? (
+                  <>
+                    {onOpenTakes ? <button type="button" className="secondary" onClick={onOpenTakes}>去搜台词</button> : null}
+                    <button type="button" className="secondary" disabled={transcribeBusy} onClick={() => void cancelBackgroundTranscribe()}>
+                      {transcribeBusy ? "正在停止…" : "停止转写"}
+                    </button>
+                  </>
+                ) : complete ? (
+                  <>
+                    {transcribeTask?.status === "completed" && onOpenTakes ? (
+                      <button type="button" onClick={onOpenTakes}>去 Take 镜次搜台词</button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className={transcribeTask?.status === "completed" ? "secondary" : undefined}
+                      disabled={transcribeBusy}
+                      onClick={() => void startBackgroundTranscribe()}
+                    >
+                      {transcribeBusy ? "提交中…" : transcribeTask?.status === "completed" ? "补转未缓存 Take" : "立即后台转写对白"}
+                    </button>
+                  </>
+                ) : null}
+              </div>
+            </div>
+            <div className="sync-post-enrichment-options">
+              <label className="sync-post-option">
+                <input
+                  type="checkbox"
+                  checked={Boolean(runtimeSettings?.auto_transcribe_after_sync)}
+                  disabled={runtimeSaving || !runtimeSettings}
+                  onChange={(event) => void toggleRuntimeOption("auto_transcribe_after_sync", event.target.checked)}
+                />
+                <span>
+                  <strong>同步后自动后台转写对白</strong>
+                  <small>每个 Take 只转 1 条代表轨，完成后可用 ⌘K 或「素材 → Take 镜次」按台词筛素材</small>
+                </span>
+              </label>
+              <label className="sync-post-option">
+                <input
+                  type="checkbox"
+                  checked={Boolean(runtimeSettings?.local_vision_enabled)}
+                  disabled={runtimeSaving || !runtimeSettings}
+                  onChange={(event) => void toggleRuntimeOption("local_vision_enabled", event.target.checked)}
+                />
+                <span>
+                  <strong>同步后自动分析画面与景别</strong>
+                  <small>本地多模态识别特写/近景、人物动作与表情，供语义检索</small>
+                </span>
+              </label>
+              <label className="sync-post-option">
+                <input
+                  type="checkbox"
+                  checked={Boolean(runtimeSettings?.face_identity_enabled || runtimeSettings?.speaker_identity_enabled)}
+                  disabled={runtimeSaving || !runtimeSettings}
+                  onChange={(event) => void toggleRuntimeOption("identity", event.target.checked)}
+                />
+                <span>
+                  <strong>人脸与声纹演员归类</strong>
+                  <small>后台自动归并同演员镜头与说话人，供「演员」页按角色筛素材</small>
+                </span>
+              </label>
+            </div>
+            {transcribeActive ? (
+              <div className="multicam-sync-progress">
+                <div>
+                  <span>{transcribeTask?.message || "正在后台转写 Take 对白（边转边可搜）…"}</span>
+                  {transcribeDone !== null && transcribeTotal !== null ? <strong>{transcribeDone} / {transcribeTotal}</strong> : null}
+                </div>
+                {transcribeDone !== null && transcribeTotal !== null ? (
+                  <progress value={transcribeDone} max={transcribeTotal} aria-label="对白转写进度" />
+                ) : null}
+              </div>
+            ) : transcribeTask?.status === "completed" ? (
+              <p className="sync-post-enrichment-status" role="status">
+                对白转写已完成（{activityLabel(transcribeTask.completed_at || transcribeTask.started_at || undefined)}），现在可以按台词搜索并筛选 Take。
+              </p>
+            ) : transcribeTask?.status === "failed" && transcribeTask.error ? (
+              <p className="multicam-sync-error" role="alert">上次对白转写失败：{transcribeTask.error}</p>
+            ) : null}
+            {runtimeNotice ? <p className="multicam-sync-error" role="alert">{runtimeNotice}</p> : null}
+          </section>
+        ) : null}
 
         <section className="multicam-sync-live" aria-label="最近活动" aria-live="polite">
           <header><h2>最近活动</h2>{lastActivity && <time>{activityLabel(lastActivity)}</time>}</header>

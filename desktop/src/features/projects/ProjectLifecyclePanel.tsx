@@ -328,7 +328,7 @@ export function ProjectLifecyclePanel({ baseUrl, workspaceId = baseUrl, onOpenEx
                 </div>
                 <label className="lifecycle-field"><span>项目名称</span><input autoFocus required value={name} onChange={(event) => setName(event.target.value)} placeholder="输入项目名称" /></label>
                 {raw ? <div className="lifecycle-field">
-                  <label htmlFor={rootsId}>原始视频与同期录音目录</label>
+                  <label htmlFor={rootsId}>素材目录</label>
                   <div className="lifecycle-path-row">
                     <textarea id={rootsId} required rows={2} value={mediaRoots} onChange={(event) => setMediaRoots(event.target.value)} spellCheck={false} placeholder="每行一个素材目录" />
                     {isTauri() && <button type="button" className="secondary" onClick={() => void chooseMediaRoots()}>选择目录…</button>}

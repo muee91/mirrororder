@@ -12,11 +12,24 @@ from .models import Clip
 from .script_supervisor_store import ScriptSupervisorStore
 from .semantic_encoder import SemanticEncoder
 from .semantic_store import SemanticStore
+from .timebase import fcpxml_project_timebase, timebase_fps
 from .transcript import TranscriptStore, slice_transcript
 from .workspace_db import WorkspaceDatabase
 
 
 SEMANTIC_SOURCES = {"visual", "speech", "slate"}
+
+
+def _format_master_tc(seconds: float, fps: float) -> str:
+    rate = float(fps) if isinstance(fps, (int, float)) and float(fps) > 0 else 25.0
+    fps_int = max(1, int(round(rate)))
+    total_frames = max(0, int(round(max(0.0, float(seconds or 0.0)) * rate)))
+    ff = total_frames % fps_int
+    total_sec = total_frames // fps_int
+    ss = total_sec % 60
+    mm = (total_sec // 60) % 60
+    hh = total_sec // 3600
+    return f"{hh:02d}:{mm:02d}:{ss:02d}:{ff:02d}"
 
 
 def _read(path: Path) -> dict[str, Any]:
@@ -133,6 +146,20 @@ class ProjectSemanticIndexer:
             if isinstance(row, dict) and row.get("group_id")
         }
 
+    def _project_fps(self, groups: dict[str, dict[str, Any]] | None = None) -> float:
+        sync_file = Path(self.config.output_dir) / "sync" / "synchronized.fcpxml"
+        if sync_file.is_file():
+            tb = fcpxml_project_timebase(sync_file)
+            if tb.get("status") == "confirmed":
+                return timebase_fps(tb, 25.0)
+        for group in (groups or {}).values():
+            for member in _as_list(group.get("members")):
+                if isinstance(member, dict):
+                    fps = member.get("fps")
+                    if isinstance(fps, (int, float)) and float(fps) > 0:
+                        return float(fps)
+        return 25.0
+
     def _selected_groups(self, group_ids: Sequence[str] | None) -> dict[str, dict[str, Any]]:
         groups = self._groups()
         requested = {str(value) for value in (group_ids or []) if str(value)}
@@ -141,6 +168,7 @@ class ProjectSemanticIndexer:
         return {group_id: group for group_id, group in groups.items() if group_id in requested}
 
     def _visual_documents(self, groups: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+        fps = self._project_fps(groups)
         documents: list[dict[str, Any]] = []
         for group_id, group in groups.items():
             semantic = self.database.semantic(self.project_id, group_id)
@@ -201,6 +229,15 @@ class ProjectSemanticIndexer:
             name = Path(str(anchor.get("name", "") or "")).name
             if name:
                 metadata["file_name"] = name
+            anchor_tl = float(anchor.get("timeline_start", group.get("start", 0)) or 0)
+            anchor_src = float(anchor.get("source_start", 0) or 0)
+            master_time = max(0.0, anchor_tl + (max(0.0, start - anchor_src) if metadata.get("time_basis") == "source" else start))
+            metadata["master_time"] = round(master_time, 3)
+            metadata["master_tc"] = _format_master_tc(master_time, fps)
+            metadata["fps"] = fps
+            take_index = int(group.get("take_index", 0) or 0)
+            if take_index > 0:
+                metadata["take_index"] = take_index
             provider = _clean_text(data.get("provider"), 120)
             if provider:
                 if provider in {"renamerx", "renamerx-local", "renamerx-local-ai"}:
@@ -236,6 +273,7 @@ class ProjectSemanticIndexer:
         fallback so semantic search never becomes less capable after this upgrade.
         """
         transcript_store = TranscriptStore(self.config.transcript_dir)
+        fps = self._project_fps(groups)
         documents: list[dict[str, Any]] = []
         camera_rank = {"B": 0, "C": 1, "A": 2}
         bindings = self.media_store.project_snapshot(self.workspace_id, self.project_id) if isinstance(self.media_store, DeviceMediaStore) else None
@@ -254,11 +292,13 @@ class ProjectSemanticIndexer:
             for member in members:
                 media_path = (self.media_store.resolve_from_snapshot(bindings, member) if bindings is not None
                               else self.media_store.resolve(self.workspace_id, self.project_id, member))
-                if not media_path:
+                fallback_path = str(member.get("media_path", "") or "")
+                media_id = str(member.get("media_id", "") or "")
+                if not media_path and not media_id and not fallback_path:
                     continue
-                clip = _clip_for_member(member, media_path)
-                transcript = transcript_store.load(clip)
-                if transcript is None:
+                clip = _clip_for_member(member, media_path or fallback_path)
+                transcript = transcript_store.load(clip, require_identity=not bool(media_path))
+                if transcript is None or transcript.error:
                     continue
                 sliced = slice_transcript(
                     transcript,
@@ -267,7 +307,9 @@ class ProjectSemanticIndexer:
                 )
                 camera = str(member.get("camera", "") or "")
                 clip_id = str(member.get("clip_id", "") or "")
-                media_id = str(member.get("media_id", "") or "")
+                file_name = Path(str(member.get("name", "") or "")).name
+                cameras = [str(value) for value in _as_list(group.get("cameras")) if str(value)][:12]
+                take_index = int(group.get("take_index", 0) or 0)
                 if sliced.segments:
                     for segment in sliced.segments:
                         text = _clean_text(segment.text, 2400)
@@ -288,9 +330,17 @@ class ProjectSemanticIndexer:
                         if duplicate:
                             continue
                         seen_segments.append((normalized, start, end))
+                        member_tl_start = float(member.get("timeline_start", group.get("start", 0)) or 0)
+                        master_time = max(0.0, member_tl_start + start)
                         metadata = {
                             "evidence": "speech",
                             "camera": camera,
+                            "cameras": cameras,
+                            **({"file_name": file_name} if file_name else {}),
+                            **({"take_index": take_index} if take_index > 0 else {}),
+                            "master_time": round(master_time, 3),
+                            "master_tc": _format_master_tc(master_time, fps),
+                            "fps": fps,
                             "precision": "asr_segment",
                             "time_basis": "take_relative",
                             "transcript_backend": str(sliced.backend or "cache"),
@@ -320,9 +370,16 @@ class ProjectSemanticIndexer:
                 if not text or normalized in seen_fallback:
                     continue
                 seen_fallback.add(normalized)
+                member_tl_start = max(0.0, float(member.get("timeline_start", group.get("start", 0)) or 0))
                 metadata = {
                     "evidence": "speech",
                     "camera": camera,
+                    "cameras": cameras,
+                    **({"file_name": file_name} if file_name else {}),
+                    **({"take_index": take_index} if take_index > 0 else {}),
+                    "master_time": round(member_tl_start, 3),
+                    "master_tc": _format_master_tc(member_tl_start, fps),
+                    "fps": fps,
                     "precision": "take_fallback",
                     "time_basis": "take_relative",
                     "transcript_backend": str(sliced.backend or "cache"),
@@ -346,6 +403,8 @@ class ProjectSemanticIndexer:
     def _slate_documents(self, group_ids: Sequence[str] | None) -> list[dict[str, Any]]:
         board = ScriptSupervisorStore(self.config.output_dir).load()
         records = _as_dict(board.get("records"))
+        groups = self._groups()
+        fps = self._project_fps(groups)
         requested = {str(value) for value in (group_ids or []) if str(value)}
         documents: list[dict[str, Any]] = []
         status_labels = {
@@ -400,12 +459,27 @@ class ProjectSemanticIndexer:
             if not text:
                 continue
             attachments = [row for row in _as_list(record.get("attachments")) if isinstance(row, dict)]
+            linked_group = groups.get(group_id) if group_id else None
+            slate_start = float(usable.get("start", 0) or 0) if usable else 0.0
+            master_meta: dict[str, Any] = {}
+            if linked_group is not None:
+                m_time = max(0.0, float(linked_group.get("start", 0) or 0) + slate_start)
+                master_meta = {
+                    "master_time": round(m_time, 3),
+                    "master_tc": _format_master_tc(m_time, fps),
+                    "fps": fps,
+                    "cameras": [str(value) for value in _as_list(linked_group.get("cameras")) if str(value)][:12],
+                    **({"take_index": int(linked_group.get("take_index", 0) or 0)} if int(linked_group.get("take_index", 0) or 0) > 0 else {}),
+                }
+            first_name = Path(str(attachments[0].get("display_name", "") or "")).name if attachments else ""
             metadata = {
                 "evidence": "script_supervisor",
                 "record_id": str(record_id),
                 "script_scene_id": str(record.get("script_scene_id", "") or ""),
                 "status": status,
                 "standalone": not bool(group_id),
+                **({"file_name": first_name} if first_name else {}),
+                **master_meta,
             }
             documents.append(
                 {

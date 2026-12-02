@@ -102,7 +102,12 @@ class FaceEmbeddingProvider(_LegacyFaceProvider):
         result = []
         for face_index, face in enumerate(faces):
             confidence = float(face[-1])
-            if confidence < self.detection_threshold or min(float(face[2]), float(face[3])) < 42:
+            min_side = min(float(face[2]), float(face[3]))
+            # Wide-shot actors in 720p vertical frames sit around 28-40px; allow
+            # them when detector confidence is high (>= 0.70) while keeping 42px
+            # for lower-confidence detections.
+            min_allowed_side = 28.0 if confidence >= 0.70 else 42.0
+            if confidence < self.detection_threshold or min_side < min_allowed_side:
                 continue
             bbox = [float(value) for value in face[:4]]
             landmarks = [float(value) for value in face[4:14]]

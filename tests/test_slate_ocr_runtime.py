@@ -155,3 +155,59 @@ def test_attached_slate_auto_queues_ocr_without_embedding_device_path(tmp_path: 
     Stub.submit.reset_mock()
     TaskManager._queue_slate_ocr(Stub(), "proj-1", SimpleNamespace(slate=None))
     Stub.submit.assert_not_called()
+
+
+def test_attach_photo_folder_skips_appledouble_writes_relative_toml_and_runs_ocr(tmp_path: Path) -> None:
+    proj_dir = tmp_path / "proj"
+    (proj_dir / "inputs").mkdir(parents=True)
+    (proj_dir / "output").mkdir(parents=True)
+    cfg_path = proj_dir / "project.toml"
+    cfg_path.write_text('[project]\nname = "demo"\n\n[input]\nkind = "media-directory"\nscript = "./inputs/script.docx"\n', encoding="utf-8")
+
+    photo_src = tmp_path / "external_slate_photos"
+    photo_src.mkdir()
+    jpeg_header = b"\xff\xd8\xff\xe0" + b"\x00" * 32 + b"\xff\xd9"
+    (photo_src / "._IMG_001.jpg").write_bytes(b"appledouble junk")
+    (photo_src / "IMG_2.jpg").write_bytes(jpeg_header)
+    (photo_src / "IMG_1.jpg").write_bytes(jpeg_header)
+    (photo_src / "IMG_10.jpg").write_bytes(jpeg_header)
+
+    config = SimpleNamespace(config_path=cfg_path, output_dir=proj_dir / "output", slate=None)
+    attached = slate_ocr_runtime.attach_project_slate_source(
+        config,
+        project_id="proj-1",
+        source_dir=str(photo_src),
+    )
+    assert attached["kind"] == "photo_batch"
+    assert attached["pages_total"] == 3
+    toml_text = cfg_path.read_text(encoding="utf-8")
+    assert 'slate = "./inputs/slate-photos"' in toml_text
+    assert str(photo_src) not in toml_text
+
+    updated_cfg = SimpleNamespace(config_path=cfg_path, output_dir=proj_dir / "output", slate=proj_dir / "inputs" / "slate-photos")
+
+    def fake_extract(payload: dict, config=None) -> dict:
+        page = payload["page_label"]
+        return {
+            "provider": "synthetic",
+            "model": "vlm",
+            "warning": "",
+            "candidates": [{
+                "page": page, "row": 1, "episode": 10, "scene": "10-2", "shot": "1",
+                "take": "1", "status": "usable", "note": "A拉芳远",
+                "camera_clips": {"A": f"A003C00{page}", "B": f"B003C00{page}"},
+                "confidence": 0.92, "authority": True,
+            }],
+        }
+
+    with mock.patch.object(slate_ocr_runtime, "extract_paper_slate_photo_candidates", side_effect=fake_extract):
+        summary = slate_ocr_runtime.run_slate_ocr(updated_cfg, project_id="proj-1", task_id="task_dir")
+
+    assert summary["status"] == "completed"
+    assert summary["pages_total"] == 3
+    assert summary["pages_done"] == 3
+    state = slate_ocr_runtime.read_slate_candidates(updated_cfg, "proj-1")
+    assert len(state["candidates"]) == 3
+    assert state["candidates"][0]["camera_clips"] == {"A": "A003C001", "B": "B003C001"}
+    assert all(row["authority"] is False for row in state["candidates"])
+    assert str(photo_src) not in json.dumps(state, ensure_ascii=False)

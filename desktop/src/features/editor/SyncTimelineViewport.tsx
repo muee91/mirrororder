@@ -15,6 +15,7 @@ interface Props {
   playing: boolean;
   canPlay: boolean;
   onSeek: (frame: number, trackId?: string) => void;
+  onSelectTrack?: (trackId: string) => void;
   onTogglePlay: () => void;
   onOpenRecordings?: () => void;
 }
@@ -96,15 +97,34 @@ const TrackClipLayer = memo(function TrackClipLayer({ track, index, view, rate, 
   });
 });
 
-const Track = memo(function Track({ track, view, rate, cursor, selected, onSeek, ticks }: {
-  track: MulticamSyncTrack; view: FrameWindow; rate: FrameRate; cursor: number; selected: boolean; onSeek: Props["onSeek"]; ticks: number[];
+const Track = memo(function Track({ track, view, rate, cursor, selected, onSeek, onSelectTrack, ticks }: {
+  track: MulticamSyncTrack; view: FrameWindow; rate: FrameRate; cursor: number; selected: boolean;
+  onSeek: Props["onSeek"]; onSelectTrack?: Props["onSelectTrack"]; ticks: number[];
 }) {
   const index = useMemo(() => indexClips(track.clips), [track.clips]);
   const active = selected ? activeClip(index, toSeconds(cursor, rate)) : undefined;
   const activeClipKey = active ? `${active.clip_id}:${active.timeline_start}` : "";
   const x = framePosition(cursor, view) * 100;
-  return <div className="multicam-sync-track" data-track-id={track.track_id} style={{ "--camera-color": cameraColor(track.camera) } as CSSProperties}>
-    <div className="multicam-sync-track-label"><strong>{track.camera}</strong><span title={`${track.clip_count} 个片段`}>{track.clip_count} 段</span></div>
+  return <div className={`multicam-sync-track${selected ? " is-active-track" : ""}`} data-track-id={track.track_id} style={{ "--camera-color": cameraColor(track.camera) } as CSSProperties}>
+    <div
+      role="button"
+      tabIndex={0}
+      className="multicam-sync-track-label"
+      aria-label={`切换监听 ${track.label}`}
+      aria-current={selected ? "true" : undefined}
+      title={`切换监听 ${track.label}（${track.clip_count} 个片段）`}
+      onClick={() => onSelectTrack?.(track.track_id)}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          event.stopPropagation();
+          onSelectTrack?.(track.track_id);
+        }
+      }}
+    >
+      <strong>{track.camera}</strong>
+      <span>{track.clip_count} 段</span>
+    </div>
     <div className="multicam-sync-track-lane" aria-label={`${track.label} 同步轨道`}>
       <TrackTickMarks ticks={ticks} view={view} />
       <TrackClipLayer track={track} index={index} view={view} rate={rate} activeClipKey={activeClipKey} onSeek={onSeek} />
@@ -113,7 +133,7 @@ const Track = memo(function Track({ track, view, rate, cursor, selected, onSeek,
   </div>;
 });
 
-const Overview = memo(function Overview({ timeline }: { timeline: MulticamSyncTimeline }) {
+const Overview = memo(function Overview({ timeline, rate }: { timeline: MulticamSyncTimeline; rate: FrameRate }) {
   const ref = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
     const canvas = ref.current;
@@ -124,22 +144,38 @@ const Overview = memo(function Overview({ timeline }: { timeline: MulticamSyncTi
       const context = canvas.getContext("2d");
       if (!context) return;
       context.scale(ratio, ratio);
-      const row = height / Math.max(1, timeline.tracks.length);
+      const placements = timeline.recordings?.placements ?? [];
+      const hasAudio = placements.length > 0;
+      const totalRows = Math.max(1, timeline.tracks.length + (hasAudio ? 1 : 0));
+      const row = height / totalRows;
       timeline.tracks.forEach((track, trackIndex) => {
         context.fillStyle = cameraColor(track.camera);
         for (const clip of track.clips) context.fillRect(clip.timeline_start / timeline.duration_seconds * width,
           trackIndex * row, Math.max(0.5, clip.duration / timeline.duration_seconds * width), Math.max(1, row - 1));
       });
+      if (hasAudio) {
+        const totalFrames = Math.max(1, timeline.duration_seconds * rate.numerator / Math.max(1, rate.denominator));
+        const audioY = timeline.tracks.length * row;
+        context.fillStyle = "#4faea9";
+        for (const item of placements) {
+          context.fillRect(
+            (item.at / totalFrames) * width,
+            audioY,
+            Math.max(0.6, (Math.max(1, item.frames) / totalFrames) * width),
+            Math.max(1.5, row - 1),
+          );
+        }
+      }
     };
     draw();
     const observer = new ResizeObserver(draw); observer.observe(canvas);
     return () => observer.disconnect();
-  }, [timeline]);
+  }, [timeline, rate]);
   return <canvas ref={ref} className="multicam-sync-overview-map" aria-hidden="true" />;
 });
 
 const WavClipLayer = memo(function WavClipLayer({ visible, view, activePlacementKey, onPick }: {
-  visible: SyncRecordingPlacement[]; view: FrameWindow; activePlacementKey: number; onPick: (frame: number) => void;
+  visible: SyncRecordingPlacement[]; view: FrameWindow; activePlacementKey: number; onPick: (frame: number | null, openInspector?: boolean) => void;
 }) {
   return visible.map((item) => {
     const spanFrames = Math.max(1, item.frames);
@@ -149,8 +185,9 @@ const WavClipLayer = memo(function WavClipLayer({ visible, view, activePlacement
     return <button type="button" key={`${item.media_id}:${item.at}`} draggable={false}
       className={`multicam-sync-clip is-wav-clip${active ? " is-selected" : ""}`}
       style={{ left: `${left}%`, width: `${Math.max(0.4, right - left)}%` }}
-      title={`同期 WAV · ${item.name} · 母版第 ${item.at} 帧`}
-      onClick={() => onPick(item.at)}><span>{item.name}</span></button>;
+      title={`${item.track || "音轨"} · ${item.name}（双击打开音轨检查）`}
+      onDoubleClick={() => onPick(null, true)}
+      onClick={(event) => { if (event.detail === 0) onPick(item.at, true); }}><span>{item.name}</span></button>;
   });
 });
 
@@ -165,8 +202,8 @@ function lastPlacementBoundary(boundaries: number[], cursor: number) {
   return boundaries[low - 1] ?? -Infinity;
 }
 
-const WavTrack = memo(function WavTrack({ placements, view, cursor, ticks, onPick }: {
-  placements: SyncRecordingPlacement[]; view: FrameWindow; cursor: number; ticks: number[]; onPick: (frame: number) => void;
+const WavTrack = memo(function WavTrack({ label, placements, view, cursor, ticks, onPick }: {
+  label: string; placements: SyncRecordingPlacement[]; view: FrameWindow; cursor: number; ticks: number[]; onPick: (frame: number | null, openInspector?: boolean) => void;
 }) {
   const visible = useMemo(() => placements.filter(item => item.at + Math.max(1, item.frames) > view.start && item.at < view.start + view.span),
     [placements, view]);
@@ -176,10 +213,10 @@ const WavTrack = memo(function WavTrack({ placements, view, cursor, ticks, onPic
   return (
     <div className="multicam-sync-track is-wav-track" data-track-role="sync-wav">
       <div className="multicam-sync-track-label">
-        <strong>WAV</strong>
-        <span title={`${placements.length} 段同期声已上轨`}>{placements.length} 段</span>
+        <strong title={label}>{label}</strong>
+        <span title={`${placements.length} 段音频已上轨`}>{placements.length} 段</span>
       </div>
-      <div className="multicam-sync-track-lane is-wav-lane" aria-label="同期录音波形轨">
+      <div className="multicam-sync-track-lane is-wav-lane" aria-label={`${label} 音频轨道`}>
         <TrackTickMarks ticks={ticks} view={view} />
         <WavClipLayer visible={visible} view={view} activePlacementKey={activePlacementKey} onPick={onPick} />
         {x >= 0 && x <= 100 ? <span className="multicam-sync-playhead-line" style={{ left: `${x}%` }} aria-hidden="true" /> : null}
@@ -188,33 +225,43 @@ const WavTrack = memo(function WavTrack({ placements, view, cursor, ticks, onPic
   );
 });
 
-export function SyncTimelineViewport({ timeline, rate, frameAccurate, cursor, trackId, playing, canPlay, onSeek, onTogglePlay, onOpenRecordings }: Props) {
+export function SyncTimelineViewport({ timeline, rate, frameAccurate, cursor, trackId, playing, canPlay, onSeek, onSelectTrack, onTogglePlay, onOpenRecordings }: Props) {
   const total = Math.max(1, Math.ceil(timeline.duration_seconds * rate.numerator / rate.denominator));
   const initialZoom = LEVELS.filter(level => level <= Math.max(1, timeline.duration_seconds / 600)).at(-1) ?? 1;
   const [view, setView] = useState<FrameWindow>(() => boundedWindow(0, total / initialZoom, total));
   const [width, setWidth] = useState(800);
   const [dragMode, setDragMode] = useState("");
   const [draft, setDraft] = useState(timecode(cursor, rate));
+  const [copiedTc, setCopiedTc] = useState(false);
   const editing = useRef(false);
   const [inputError, setInputError] = useState("");
   const surfaceRef = useRef<HTMLDivElement>(null);
   const rulerRef = useRef<HTMLDivElement>(null);
   const drag = useRef<{ mode: "seek" | "pan"; x: number; view: FrameWindow; left: number; width: number; track?: string } | null>(null);
-  const latest = useRef({ view, cursor, onSeek, total, onOpenRecordings }); latest.current = { view, cursor, onSeek, total, onOpenRecordings };
+  const latest = useRef({ view, cursor, onSeek, total, onOpenRecordings, playing });
+  latest.current = { view, cursor, onSeek, total, onOpenRecordings, playing };
   const minSpan = Math.max(2, Math.floor(width / 12));
   const zoom = total / view.span;
   const zoomValue = LEVELS.find(level => Math.abs(level - zoom) <= level * 0.00001) ?? zoom;
   const seek = useCallback((frame: number, camera?: string) => {
     latest.current.onSeek(clamp(Math.round(frame), 0, latest.current.total - 1), camera);
   }, []);
-  const pickRecording = useCallback((frame: number) => {
-    seek(frame);
-    latest.current.onOpenRecordings?.();
+  const pickRecording = useCallback((frame: number | null, openInspector = false) => {
+    if (frame !== null) seek(frame);
+    if (openInspector) latest.current.onOpenRecordings?.();
   }, [seek]);
   useEffect(() => { if (!editing.current) setDraft(timecode(cursor, rate)); }, [cursor, rate]);
   useEffect(() => {
     const current = latest.current.view;
-    if (!drag.current && (cursor < current.start || cursor >= current.start + current.span)) {
+    if (drag.current) return;
+    if (latest.current.playing) {
+      // Smooth NLE page-scroll: when playhead nears the right edge (90%), page forward cleanly.
+      if (cursor >= current.start + current.span * 0.9 || cursor < current.start) {
+        setView(boundedWindow(cursor - current.span * 0.15, current.span, total));
+      }
+      return;
+    }
+    if (cursor < current.start || cursor >= current.start + current.span) {
       setView(revealFrame(cursor, current, total));
     }
   }, [cursor, total]);
@@ -263,6 +310,18 @@ export function SyncTimelineViewport({ timeline, rate, frameAccurate, cursor, tr
     cursor >= current.start && cursor <= current.start + current.span ? cursor : current.start + current.span / 2, total, minSpan));
   const reveal = (frame: number) => { seek(frame); setView(current => boundedWindow(frame - current.span / 2, current.span, total)); };
   const x = framePosition(cursor, view) * 100;
+  const audioTrackGroups = useMemo(() => {
+    const placements = timeline.recordings?.placements ?? [];
+    if (!placements.length) return [];
+    const grouped = new Map<string, SyncRecordingPlacement[]>();
+    for (const item of placements) {
+      const key = (item.track || "").trim() || "音轨";
+      const list = grouped.get(key);
+      if (list) list.push(item);
+      else grouped.set(key, [item]);
+    }
+    return [...grouped.entries()];
+  }, [timeline.recordings?.placements]);
   const tickFrames = useMemo(() => rulerTicks(view, width), [view, width]);
   return <div className="multicam-sync-timeline-pane">
     <div className="multicam-sync-controls">
@@ -292,6 +351,21 @@ export function SyncTimelineViewport({ timeline, rate, frameAccurate, cursor, tr
           onFocus={() => { editing.current = true; }} onBlur={() => { editing.current = false; }}
           onChange={event => { setDraft(event.target.value); setInputError(""); }} />
         <button type="submit" disabled={!frameAccurate}>定位</button>
+        <button
+          type="button"
+          className="sync-copy-tc"
+          disabled={!frameAccurate}
+          title="复制当前母版时间码，可直接粘贴到 DaVinci Resolve / Premiere / FCP 跳转"
+          onClick={() => {
+            const tc = timecode(cursor, rate);
+            void globalThis.navigator?.clipboard?.writeText?.(tc).then(() => {
+              setCopiedTc(true);
+              globalThis.setTimeout(() => setCopiedTc(false), 1600);
+            }).catch(() => undefined);
+          }}
+        >
+          {copiedTc ? "已复制 TC" : "复制 TC"}
+        </button>
         <span className="sync-rate">{frameAccurate ? `${Number((rate.numerator / rate.denominator).toFixed(3))} fps${rate.denominator !== 1 ? " · 非丢帧" : ""}` : "时间基待确认"}</span>
         {inputError && <span id="sync-timecode-error" role="alert">{inputError}</span>}
       </form>
@@ -309,7 +383,7 @@ export function SyncTimelineViewport({ timeline, rate, frameAccurate, cursor, tr
     <div className="multicam-sync-overview" aria-label="同步母版全局总览">
       <label htmlFor="multicam-sync-cursor">全局总览</label>
       <div className="sync-overview-map">
-        <Overview timeline={timeline} />
+        <Overview timeline={timeline} rate={rate} />
         <span className="sync-overview-window" style={{ left: `${view.start / total * 100}%`, width: `${view.span / total * 100}%` }} />
         <span className="sync-overview-playhead" style={{ left: `${cursor / total * 100}%` }} />
         <input id="multicam-sync-cursor" type="range" min="0" max={toSeconds(total - 1, rate)}
@@ -344,9 +418,9 @@ export function SyncTimelineViewport({ timeline, rate, frameAccurate, cursor, tr
           {x >= 0 && x <= 100 ? <i className="sync-playhead-grip" style={{ left: `${x}%` }} aria-hidden="true"><svg viewBox="0 0 12 16"><path d="M1 1h10v8l-5 6-5-6Z" /></svg></i> : null}
         </div>
       </div>
-      {timeline.tracks.map(track => <Track key={track.track_id} track={track} view={view} rate={rate} cursor={cursor} selected={track.track_id === trackId} onSeek={seek} ticks={tickFrames} />)}
-      {timeline.recordings?.placements?.length ? <WavTrack placements={timeline.recordings.placements} view={view}
-        cursor={cursor} ticks={tickFrames} onPick={pickRecording} /> : null}
+      {timeline.tracks.map(track => <Track key={track.track_id} track={track} view={view} rate={rate} cursor={cursor} selected={track.track_id === trackId} onSeek={seek} onSelectTrack={onSelectTrack} ticks={tickFrames} />)}
+      {audioTrackGroups.map(([trackLabel, group]) => <WavTrack key={trackLabel} label={trackLabel} placements={group} view={view}
+        cursor={cursor} ticks={tickFrames} onPick={pickRecording} />)}
     </div>
   </div>;
 }

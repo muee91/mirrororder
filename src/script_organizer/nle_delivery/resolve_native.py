@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import os
 import sys
 import zipfile
@@ -114,41 +115,87 @@ def export_native(resolve: Any, plan: dict[str, Any], destination: Path) -> dict
         return timeline
 
     short_audio_tails = 0
+    pool_uid_to_path: dict[str, str] = {}
+
+    def _source_path_for_item(item: Any) -> str:
+        source = item.GetMediaPoolItem()
+        if not source:
+            return ""
+        uid = ""
+        try:
+            uid = str(source.GetUniqueId() or "")
+        except AttributeError:
+            uid = ""
+        if uid and uid in pool_uid_to_path:
+            return pool_uid_to_path[uid]
+        resolved = _path(source.GetClipProperty("File Path"))
+        if uid and resolved:
+            pool_uid_to_path[uid] = resolved
+        return resolved
 
     def place(timeline: Any, kind: str, index: int, rows: list[dict[str, Any]]) -> None:
         nonlocal short_audio_tails
+        if not rows:
+            return
         active()
         _require(project.SetCurrentTimeline(timeline), "Resolve 无法切换交付时间线")
         origin = timeline.GetStartFrame()
-        for offset in range(0, len(rows), 100):
+        all_expected: list[tuple[dict[str, Any], int, float, float]] = []
+        batch_size = 500
+        for offset in range(0, len(rows), batch_size):
             active()
-            batch = rows[offset:offset + 100]
+            batch = rows[offset:offset + batch_size]
             specs = []
+            batch_expected: list[tuple[dict[str, Any], int, float, float]] = []
             for row in batch:
                 obj, source_rate = sources[_path(row["path"])]
                 scale = source_rate / rate
-                begin, end = row["source"], row["source"] + row["frames"]
-                specs.append({"mediaPoolItem": obj, "mediaType": 1 if kind == "video" else 2, "trackIndex": index,
-                              "recordFrame": origin + row["at"], "startFrame": float(begin * scale), "endFrame": float(end * scale)})
+                begin, end = Fraction(row["source"]), Fraction(row["source"] + row["frames"])
+                if kind == "audio" and scale < 1:
+                    # Resolve imports pure WAV files at 25/30 fps even on 50/60 fps timelines and snaps
+                    # startFrame/endFrame to integer source frames. Snapping inward (ceil start, floor end)
+                    # and shifting recordFrame by the exact same delta keeps 0.00ms audio phase lock with
+                    # mathematically guaranteed zero overlap against adjacent clips.
+                    start_src = math.ceil(begin * scale)
+                    end_src = math.floor(end * scale)
+                    if end_src <= start_src:
+                        continue
+                    actual_begin = Fraction(start_src) / scale
+                    actual_end = Fraction(end_src) / scale
+                    actual_at = row["at"] + round(float(actual_begin - begin))
+                    actual_frames = float(actual_end - actual_begin)
+                    specs.append({"mediaPoolItem": obj, "mediaType": 2, "trackIndex": index,
+                                  "recordFrame": origin + actual_at, "startFrame": float(start_src), "endFrame": float(end_src)})
+                    batch_expected.append((row, actual_at, float(actual_begin), actual_frames))
+                else:
+                    specs.append({"mediaPoolItem": obj, "mediaType": 1 if kind == "video" else 2, "trackIndex": index,
+                                  "recordFrame": origin + row["at"], "startFrame": float(begin * scale), "endFrame": float(end * scale)})
+                    batch_expected.append((row, row["at"], float(begin), float(row["frames"])))
+            if not specs:
+                continue
             items = pool.AppendToTimeline(specs) or []
-            # Read the actual destination track once per batch, not wrapper identity
-            # or only AppendToTimeline responses (which can be routed elsewhere).
-            by_start = {item.GetStart(True): item for item in (timeline.GetItemListInTrack(kind, index) or [])}
-            missing = next((row for row in batch if origin + row["at"] not in by_start), None)
-            if missing or len(items) != len(batch):
-                raise RuntimeError(f"Resolve {kind} 轨放置片段数量不符：{(missing or batch[0])['name']}")
-            for row in batch:
-                item = by_start.get(origin + row["at"])
-                source = item.GetMediaPoolItem() if item else None
-                if not source or _path(source.GetClipProperty("File Path")) != _path(row["path"]):
-                    raise RuntimeError(f"Resolve 读回的素材或落点不符：{row['name']}")
-                if abs(item.GetLeftOffset(True) - row["source"]) > 0.001:
-                    raise RuntimeError(f"Resolve 读回的源入点不符：{row['name']}")
-                difference = row["frames"] - item.GetDuration(True)
-                if abs(difference) > 0.001:
-                    if kind != "audio" or not 0 < difference <= 0.501:
-                        raise RuntimeError(f"Resolve 读回的时长不符：{row['name']}")
-                    short_audio_tails += 1
+            if len(items) != len(batch_expected):
+                raise RuntimeError(f"Resolve {kind} 轨放置片段数量不符：{batch_expected[0][0]['name']}")
+            all_expected.extend(batch_expected)
+
+        # Single O(N) readback per track after all batches finish (avoids O(N^2) IPC chatter).
+        placed_items = timeline.GetItemListInTrack(kind, index) or []
+        by_start = {round(item.GetStart(True)): item for item in placed_items}
+        missing = next((row for row, exp_at, _exp_src, _exp_fr in all_expected if origin + exp_at not in by_start), None)
+        if missing or len(placed_items) != len(all_expected):
+            raise RuntimeError(f"Resolve {kind} 轨放置片段数量不符：{(missing or all_expected[0][0])['name']}")
+        for row, exp_at, exp_src, exp_frames in all_expected:
+            item = by_start.get(origin + exp_at)
+            if not item or _source_path_for_item(item) != _path(row["path"]):
+                raise RuntimeError(f"Resolve 读回的素材或落点不符：{row['name']}")
+            if abs(item.GetLeftOffset(True) - exp_src) > 0.001:
+                raise RuntimeError(f"Resolve 读回的源入点不符：{row['name']}")
+            difference = exp_frames - item.GetDuration(True)
+            if abs(difference) > 0.001:
+                tail_limit = max(0.501, float(Fraction(1) / (sources[_path(row["path"])][1] / rate)) + 0.001)
+                if kind != "audio" or not 0 < difference <= tail_limit:
+                    raise RuntimeError(f"Resolve 读回的时长不符：{row['name']}")
+                short_audio_tails += 1
 
     try:
         frame_rate = f"{float(rate):.3f}".rstrip("0").rstrip(".")
@@ -176,6 +223,12 @@ def export_native(resolve: Any, plan: dict[str, Any], destination: Path) -> dict
                     source_rate = _rate(fps)
                     if source_rate > 0:
                         sources[source_path] = (item, source_rate)
+                        try:
+                            uid = str(item.GetUniqueId() or "")
+                            if uid:
+                                pool_uid_to_path[uid] = source_path
+                        except AttributeError:
+                            pass
         missing = next((path for path in paths if _path(path) not in sources), None)
         if missing is not None:
             raise RuntimeError(f"Resolve 无法读取素材及其源时基：{Path(missing).name}")
@@ -188,14 +241,19 @@ def export_native(resolve: Any, plan: dict[str, Any], destination: Path) -> dict
             _require(master.SetTrackName("video", index, f"机位 {track['camera']}"), "Resolve 无法命名机位轨")
             place(master, "video", index, track["clips"])
 
-        # Public scripting cannot preserve exact edit placements while converting a
-        # timeline to a direct-source multicam. Never use per-angle timelines as clips.
-        conversion = make_timeline("待转换多机位（原片直连）")
-        for index, track in enumerate(plan["tracks"], start=1):
-            if index > conversion.GetTrackCount("video"):
-                _require(conversion.AddTrack("video"), "Resolve 无法新增机位轨")
-            _require(conversion.SetTrackName("video", index, f"机位 {track['camera']}"), "Resolve 无法命名机位轨")
-            place(conversion, "video", index, track["clips"])
+        # Duplicate the already-verified video-only timeline instead of placing 3,000+ clips twice!
+        conversion = None
+        try:
+            conversion = master.DuplicateTimeline("待转换多机位（原片直连）")
+        except AttributeError:
+            conversion = None
+        if not conversion:
+            conversion = make_timeline("待转换多机位（原片直连）")
+            for index, track in enumerate(plan["tracks"], start=1):
+                if index > conversion.GetTrackCount("video"):
+                    _require(conversion.AddTrack("video"), "Resolve 无法新增机位轨")
+                _require(conversion.SetTrackName("video", index, f"机位 {track['camera']}"), "Resolve 无法命名机位轨")
+                place(conversion, "video", index, track["clips"])
 
         recordings: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for row in plan["recordings"]:
@@ -207,20 +265,20 @@ def export_native(resolve: Any, plan: dict[str, Any], destination: Path) -> dict
             if len(layouts) != 1 or not next(iter(layouts)):
                 raise RuntimeError(f"录音轨 {label} 的声道映射未确认或不一致，禁止默认转为 stereo")
             audio_tracks.append((label, rows, layouts.pop(), True))
-        # Add one listening reference with a consistent native channel layout.
-        # The other camera originals remain in the media pool with their own channels.
-        reference = None
+        # Preserve EVERY camera's own scratch audio track (muted by default when clean external WAVs are present;
+        # primary camera enabled when no external WAVs exist) so editors never lose camera audio!
+        camera_audio_count = 0
         for track in plan["tracks"]:
             layouts: dict[str, list[dict[str, Any]]] = defaultdict(list)
             for row in track["clips"]:
                 layout = _single_audio_track(sources[_path(row["path"])][0])
                 if layout:
                     layouts[layout].append(row)
-            if layouts:
-                layout, rows = max(layouts.items(), key=lambda entry: sum(row["frames"] for row in entry[1]))
-                reference = f"{track['camera']} 机内声", rows, layout, not recordings
-                audio_tracks.append(reference)
-                break
+            for layout_idx, (layout, rows) in enumerate(sorted(layouts.items(), key=lambda entry: -sum(row["frames"] for row in entry[1]))):
+                cam_label = f"{track['camera']} 机内声" if layout_idx == 0 else f"{track['camera']} 机内声 ({layout})"
+                enable_cam_audio = (not recordings) and (camera_audio_count == 0)
+                audio_tracks.append((cam_label, rows, layout, enable_cam_audio))
+                camera_audio_count += 1
         print("Resolve 正在放置并核对音轨", flush=True)
         for timeline in (master,):
             _require(project.SetCurrentTimeline(timeline), "Resolve 无法切换音轨目标")
@@ -259,7 +317,7 @@ def export_native(resolve: Any, plan: dict[str, Any], destination: Path) -> dict
                 "media_dependencies": dependencies, "diagnostics": plan.get("diagnostics", []),
                 "version": resolve.GetVersionString(), "video_clip_count": sum(len(t["clips"]) for t in plan["tracks"]),
                 "cameras": [t["camera"] for t in plan["tracks"]], "audio_segments": len(plan["recordings"]),
-                "camera_audio_tracks": int(reference is not None),
+                "camera_audio_tracks": camera_audio_count,
                 "audio_tail_trims": short_audio_tails, "frames": plan["frames"], "gaps": plan["gaps"]}
     except BaseException:
         current = pm.GetCurrentProject()

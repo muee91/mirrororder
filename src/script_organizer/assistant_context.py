@@ -35,16 +35,24 @@ def _diagnosis(timeline: dict, delivery: dict) -> dict[str, str]:
         "media_roots_unbound": "本机素材目录未登记",
         "unexpected_location": "交付文件的位置待确认",
         "file_missing": "登记的交付文件未找到",
-        "not_generated": "尚未生成交换文件",
+        "not_generated": "尚未生成工程文件（可在「导出工程」一键生成）",
     }
+    available_labels: list[str] = []
     by_reason: dict[str, list[str]] = {}
     for item in delivery.get("artifacts", []):
-        if not item["available"]:
+        if item["available"]:
+            available_labels.append(item["label"])
+        else:
             by_reason.setdefault(item["unavailable_reason"], []).append(item["label"])
-    notes = [f"同步母版已就绪，共 {timeline['clip_count']} 条视频。"]
+    rec_placed = int((timeline.get("recording_summary") or {}).get("placed_count") or 0)
+    audio_note = f"、{rec_placed} 段同期录音" if rec_placed > 0 else ""
+    ready_hint = "，可直接导出给剪辑师开始剪辑（无需等待场记、转写、剧本归集或选片）。" if "media_roots_unbound" not in by_reason else "。"
+    notes = [f"同步母版已就绪，共 {timeline['clip_count']} 条视频{audio_note}{ready_hint}"]
+    if available_labels:
+        notes.append(f"已生成可直接使用：{'、'.join(available_labels)}。")
     for reason, labels in by_reason.items():
-        notes.append(f"{'、'.join(labels)}：{reasons.get(reason, '交换文件暂不可用')}。")
-    if not by_reason:
+        notes.append(f"{'、'.join(labels)}：{reasons.get(reason, '工程文件暂不可用')}。")
+    if not by_reason and not available_labels:
         notes.append("交付清单中的交换文件可在本机打开。")
     return {"summary": "".join(notes),
             "destination": "media-binding" if "media_roots_unbound" in by_reason else "sync-delivery"}

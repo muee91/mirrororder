@@ -72,6 +72,24 @@ const QUICK_SLATE_TAGS = ["保条 ★", "临场改词", "情绪爆发", "补拍�
 const SLATE_COLUMN_WIDTHS_STORAGE_KEY = "mirrororder.slateColumnWidths.v1";
 const SLATE_INSPECTOR_STORAGE_KEY = "mirrororder.slateInspectorOpen.v1";
 
+function formatTakeMasterTc(seconds: number, fps = 25): string {
+  const rate = Number.isFinite(fps) && fps > 0 ? fps : 25;
+  const fpsInt = Math.max(1, Math.round(rate));
+  const totalFrames = Math.max(0, Math.round(Math.max(0, seconds) * rate));
+  const ff = totalFrames % fpsInt;
+  const totalSec = Math.floor(totalFrames / fpsInt);
+  const ss = totalSec % 60;
+  const mm = Math.floor(totalSec / 60) % 60;
+  const hh = Math.floor(totalSec / 3600);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(hh)}:${pad(mm)}:${pad(ss)}:${pad(ff)}`;
+}
+
+function csvCell(value: unknown): string {
+  const text = String(value ?? "").replace(/\r?\n/g, " ");
+  return /[",\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+}
+
 function newRecordId(): string {
   const id = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`;
   return `slate-${id.replaceAll("-", "").toLowerCase()}`;
@@ -256,6 +274,87 @@ function candidateTakeScore(candidate: PaperVlmCandidate, take: ReviewTakeGroup,
     }
   }
   return score + noteClueScore(candidate, take);
+}
+
+function expandClipSpec(spec: string): string[] {
+  const cleaned = spec.trim().toUpperCase().replace(/[↓～~—]/g, "-").replace(/\s+/g, "");
+  if (!cleaned) return [];
+  const results: string[] = [];
+  for (const part of cleaned.split(/[,;/、]+/)) {
+    if (!part) continue;
+    // Matches e.g. A003C004-005, A003C004-A003C005, D001C001-008, A003-004-005
+    const rangeMatch = part.match(/^([A-Z]\d{2,4})[-_]?C?(\d{2,4})-(?:[A-Z]\d{2,4}[-_]?C?)?(\d{2,4})$/);
+    if (rangeMatch) {
+      const roll = rangeMatch[1];
+      const startNum = Number.parseInt(rangeMatch[2], 10);
+      const endNum = Number.parseInt(rangeMatch[3], 10);
+      const pad = Math.max(3, rangeMatch[2].length, rangeMatch[3].length);
+      if (Number.isFinite(startNum) && Number.isFinite(endNum) && endNum >= startNum && endNum - startNum <= 25) {
+        for (let n = startNum; n <= endNum; n += 1) {
+          results.push(`${roll}c${String(n).padStart(pad, "0")}`.toLowerCase());
+        }
+        continue;
+      }
+    }
+    const singleMatch = part.match(/^([A-Z]\d{2,4})[-_]?C?(\d{2,4})$/);
+    if (singleMatch) {
+      const pad = Math.max(3, singleMatch[2].length);
+      results.push(`${singleMatch[1]}c${singleMatch[2].padStart(pad, "0")}`.toLowerCase());
+    }
+  }
+  return results;
+}
+
+function candidateClipRefs(candidate: PaperVlmCandidate): string[] {
+  const refs = new Set<string>();
+  if (candidate.camera_clips && typeof candidate.camera_clips === "object") {
+    for (const val of Object.values(candidate.camera_clips)) {
+      if (typeof val !== "string") continue;
+      for (const token of expandClipSpec(val)) refs.add(token);
+    }
+  }
+  const noteTokens = candidate.note.match(/[A-Za-z]\d{2,4}[-_]?[Cc]?\d{2,4}(?:[-↓~]\d{2,4})?/g) ?? [];
+  for (const raw of noteTokens) {
+    for (const token of expandClipSpec(raw)) refs.add(token);
+  }
+  return [...refs];
+}
+
+function takeClipMatchCount(refs: readonly string[], take: ReviewTakeGroup): number {
+  if (!refs.length) return 0;
+  let hits = 0;
+  for (const angle of take.angles) {
+    const name = (angle.name || "").toLowerCase();
+    if (!name) continue;
+    if (refs.some((ref) => name.startsWith(ref) || name.includes(ref))) hits += 1;
+  }
+  return hits;
+}
+
+function matchPaperCandidateTakes(
+  candidate: PaperVlmCandidate,
+  review: ReviewModelPayload | null,
+  used: ReadonlySet<string> = new Set(),
+): ReviewTakeGroup[] {
+  if (!review) return [];
+  const clipRefs = candidateClipRefs(candidate);
+  if (clipRefs.length > 0) {
+    const clipMatched = review.take_groups
+      .filter((take) => !used.has(take.group_id))
+      .map((take) => ({ take, hits: takeClipMatchCount(clipRefs, take) }))
+      .filter((item) => item.hits > 0);
+    if (clipMatched.length > 0) {
+      // If the paper row lists a range of clips (e.g. A003C004-005 -> multiple takes),
+      // return every matching unused take in chronological order (capped safely at 20).
+      if (clipRefs.length > 3 || clipMatched.length > 1) {
+        return clipMatched.slice(0, 20).map((item) => item.take);
+      }
+      clipMatched.sort((a, b) => b.hits - a.hits);
+      return [clipMatched[0].take];
+    }
+  }
+  const fallback = matchPaperCandidateToTake(candidate, review, used);
+  return fallback ? [fallback] : [];
 }
 
 function matchPaperCandidateToTake(
@@ -616,6 +715,35 @@ export function GoldenSlateWorkbench({ baseUrl, projectId, projectName, draftSes
     }
   }, [desktopClient, projectId, canUseSlate]);
 
+  const attachSlateSource = useCallback(async (payload: {
+    source_dir?: string;
+    images?: Array<{ name: string; data_url: string }>;
+    pdf_base64?: string;
+    filename?: string;
+  }) => {
+    if (slateBusyRef.current) return;
+    slateBusyRef.current = true;
+    if (canUseSlate()) setSlateBusy(true);
+    try {
+      const attached = await desktopClient.attachSlateSource(projectId, { ...payload, auto_start: true });
+      await loadSlateState();
+      globalThis.dispatchEvent?.(new Event("mirrororder:status-tasks-changed"));
+      if (canUseSlate()) {
+        setMessage(`已附带 ${attached.slate_name}（共 ${attached.pages_total} 页），后台逐页识别已开始。`);
+      }
+    } finally {
+      slateBusyRef.current = false;
+      if (canUseSlate()) setSlateBusy(false);
+    }
+  }, [desktopClient, projectId, loadSlateState, canUseSlate]);
+
+  const pickSlateDirectory = useCallback(async () => {
+    const picked = await desktopClient.pickDirectory();
+    const dir = (picked.path || "").trim();
+    if (!dir) return;
+    await attachSlateSource({ source_dir: dir });
+  }, [desktopClient, attachSlateSource]);
+
   const startSlateRecognition = useCallback(async () => {
     if (slateBusyRef.current) return;
     slateBusyRef.current = true;
@@ -888,6 +1016,61 @@ export function GoldenSlateWorkbench({ baseUrl, projectId, projectName, draftSes
   }, [active, projectId, review, hasUnlinkedPaperDrafts]);
   const selected = drafts.find((row) => row.record_id === selectedRecordId) ?? null;
   const selectedTake = selected?.source_group_id ? review?.take_groups.find((take) => take.group_id === selected.source_group_id) ?? null : null;
+  const selectedTakeFps = selectedTake?.angles.reduce<number | null>((acc, a) => {
+    const val = (a as unknown as { fps?: number }).fps;
+    return acc ?? (typeof val === "number" && val > 0 ? val : null);
+  }, null) ?? 25;
+  const selectedMasterTc = selectedTake ? formatTakeMasterTc(selectedTake.start + (selected?.usable_range?.start ?? 0), selectedTakeFps) : "";
+  const [copiedMasterTc, setCopiedMasterTc] = useState(false);
+
+  function copySelectedMasterTc(): void {
+    if (!selectedMasterTc) return;
+    void globalThis.navigator?.clipboard?.writeText?.(selectedMasterTc).then(() => {
+      setCopiedMasterTc(true);
+      setMessage(`已复制母版 TC ${selectedMasterTc}，可直接粘贴到剪辑软件跳转。`);
+      globalThis.setTimeout(() => setCopiedMasterTc(false), 1600);
+    }).catch(() => undefined);
+  }
+
+  function exportSlateCsv(): void {
+    const takeById = new Map((review?.take_groups ?? []).map((take) => [take.group_id, take]));
+    const statusText: Record<string, string> = { usable: "可用", partial: "部分可用", ng: "NG", unmarked: "待定" };
+    const headers = ["序号", "集", "场号", "镜号", "次号", "母版 TC", "时长(秒)", "机位与原片", "状态", "备注", "实拍对白"];
+    const lines = [headers.map(csvCell).join(",")];
+    displayedDrafts.forEach((row, idx) => {
+      const take = row.source_group_id ? takeById.get(row.source_group_id) : undefined;
+      const fps = take?.angles.reduce<number | null>((acc, a) => {
+        const val = (a as unknown as { fps?: number }).fps;
+        return acc ?? (typeof val === "number" && val > 0 ? val : null);
+      }, null) ?? 25;
+      const tc = take ? formatTakeMasterTc(take.start + (row.usable_range?.start ?? 0), fps) : "";
+      const clips = row.attachments.map((a) => `${a.camera ? `${a.camera}:` : ""}${a.display_name || a.clip_id}`).join(" / ");
+      const speech = take?.transcript?.text?.trim() ?? "";
+      lines.push([
+        idx + 1,
+        row.episode ?? "",
+        row.scene || "",
+        row.shot || "",
+        row.take_number ?? "",
+        tc,
+        take ? take.duration.toFixed(1) : "",
+        clips,
+        statusText[row.status] ?? row.status,
+        row.note || "",
+        speech.slice(0, 240),
+      ].map(csvCell).join(","));
+    });
+    const blob = new Blob(["\uFEFF" + lines.join("\r\n")], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `${(projectName || projectId || "镜序").replace(/[^\w\u4e00-\u9fa5-]+/g, "_")}-素材核对表.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    globalThis.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setMessage(`已导出 ${displayedDrafts.length} 条素材核对表 CSV（含母版 TC 与对白）。`);
+  }
   const selectedAttachment = selected?.attachments.find((item) => attachmentKey(item) === selectedClipId) ?? null;
   const inspectingMedia = inspectorView === "media" && Boolean(selectedAttachment);
   // 1500-Take 渲染预算：displayOrder/索引只随输入重建，行渲染一律 O(1) 查表。
@@ -1134,54 +1317,58 @@ export function GoldenSlateWorkbench({ baseUrl, projectId, projectName, draftSes
         if (row.source_group_id && !row.derived) usedGroups.add(row.source_group_id);
       }
       for (const candidate of candidates) {
-        const matchedTake = matchPaperCandidateToTake(candidate, review, usedGroups);
-        const take = matchedTake && !usedGroups.has(matchedTake.group_id) ? matchedTake : null;
-        const existing = take
-          ? next.find((row) => row.source_group_id === take.group_id && row.derived)
-          : undefined;
-        const mapped = take && review ? mappedScene(review, take) : null;
-        const link = take ? "场记识别·已关联 Take" : "场记识别·待指定 Take";
-        const patch: Partial<Draft> = {
-          episode: candidate.episode,
-          scene: candidate.scene,
-          shot: candidate.shot,
-          take_number: parseTakeNumber(candidate.take),
-          status: candidate.status,
-          note: candidate.note,
-          ...(mapped ? { script_scene_id: mapped.sceneId } : {}),
-          derivedSource: link,
-        };
-        const row: Draft = existing && take
-          ? {
-              ...existing,
-              ...patch,
-              attachments: mergeTakeAttachments(existing, take),
-              dirty: true,
-              derived: false,
-            }
-          : blankDraft({
-              ...patch,
-              ...(take ? {
-                source_group_id: take.group_id,
-                attachments: take.angles.map(attachmentFromAngle),
-                xmlOrder: review?.take_groups.findIndex((item) => item.group_id === take.group_id) ?? Number.MAX_SAFE_INTEGER,
-              } : {}),
-            });
-        if (existing && take) {
-          const index = next.findIndex((item) => item.record_id === existing.record_id);
-          if (index >= 0) next[index] = row;
-        } else {
-          next.push(row);
-        }
-        if (take) {
-          usedGroups.add(take.group_id);
-          matchedCount += 1;
-        } else {
-          manualCount += 1;
-        }
-        if (!firstRecordId) {
-          firstRecordId = row.record_id;
-          firstClipId = row.attachments[0] ? attachmentKey(row.attachments[0]) : "";
+        const matchedTakes = matchPaperCandidateTakes(candidate, review, usedGroups);
+        const targets: Array<ReviewTakeGroup | null> = matchedTakes.length ? matchedTakes : [null];
+        for (const matchedTake of targets) {
+          const take = matchedTake && !usedGroups.has(matchedTake.group_id) ? matchedTake : null;
+          if (matchedTake && !take) continue;
+          const existing = take
+            ? next.find((row) => row.source_group_id === take.group_id && row.derived)
+            : undefined;
+          const mapped = take && review ? mappedScene(review, take) : null;
+          const link = take ? "场记识别·已关联 Take" : "场记识别·待指定 Take";
+          const patch: Partial<Draft> = {
+            episode: candidate.episode,
+            scene: candidate.scene,
+            shot: candidate.shot,
+            take_number: parseTakeNumber(candidate.take),
+            status: candidate.status,
+            note: candidate.note,
+            ...(mapped ? { script_scene_id: mapped.sceneId } : {}),
+            derivedSource: link,
+          };
+          const row: Draft = existing && take
+            ? {
+                ...existing,
+                ...patch,
+                attachments: mergeTakeAttachments(existing, take),
+                dirty: true,
+                derived: false,
+              }
+            : blankDraft({
+                ...patch,
+                ...(take ? {
+                  source_group_id: take.group_id,
+                  attachments: take.angles.map(attachmentFromAngle),
+                  xmlOrder: review?.take_groups.findIndex((item) => item.group_id === take.group_id) ?? Number.MAX_SAFE_INTEGER,
+                } : {}),
+              });
+          if (existing && take) {
+            const index = next.findIndex((item) => item.record_id === existing.record_id);
+            if (index >= 0) next[index] = row;
+          } else {
+            next.push(row);
+          }
+          if (take) {
+            usedGroups.add(take.group_id);
+            matchedCount += 1;
+          } else {
+            manualCount += 1;
+          }
+          if (!firstRecordId) {
+            firstRecordId = row.record_id;
+            firstClipId = row.attachments[0] ? attachmentKey(row.attachments[0]) : "";
+          }
         }
       }
       return next;
@@ -1945,8 +2132,16 @@ export function GoldenSlateWorkbench({ baseUrl, projectId, projectName, draftSes
                 </div> : <button type="button" className="golden-inspector-add-take"
                   onClick={() => setTakePickerOpen(true)}>＋ 加入 Take / 镜头</button>}
                 {selected.source_group_id && onOpenTake ? <div className="golden-inspector-navigation">
+                  {selectedMasterTc ? (
+                    <button type="button" className="secondary" title="复制母版时间码，可直接粘贴到 DaVinci Resolve / Premiere / FCP 跳转" onClick={copySelectedMasterTc}>
+                      {copiedMasterTc ? "已复制 TC" : `复制 TC ${selectedMasterTc}`}
+                    </button>
+                  ) : null}
                   <button type="button" className="secondary" onClick={() => openInspectedTake("script")}>在剧本中打开</button>
                   <button type="button" className="secondary" onClick={() => openInspectedTake("review")}>看片审阅</button>
+                  <button type="button" className="secondary" onClick={exportSlateCsv}>导出核对表 CSV</button>
+                </div> : displayedDrafts.length ? <div className="golden-inspector-navigation">
+                  <button type="button" className="secondary" onClick={exportSlateCsv}>导出核对表 CSV</button>
                 </div> : null}
                 {episodeCandidates.length ? <section className="golden-episode-candidates"><header><strong>第 {selected.episode} 集候选</strong><span>{episodeCandidates.length} Take</span></header>{episodeCandidates.map((take) => <TakeListRow key={take.group_id} take={take} onSelect={() => addTake(take)} />)}</section> : null}
                 <details className="golden-inspector-advanced">
@@ -2100,6 +2295,8 @@ export function GoldenSlateWorkbench({ baseUrl, projectId, projectName, draftSes
         recognition={slateState}
         recognitionBusy={slateBusy}
         onStartRecognition={() => { void startSlateRecognition(); }}
+        onAttachSlateSource={attachSlateSource}
+        onPickSlateDirectory={pickSlateDirectory}
       />
 
     </section></div>

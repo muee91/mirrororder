@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Iterable
-from .timebase import fcpxml_project_timebase, first_frame_at_or_after
+from .timebase import fcpxml_project_timebase, first_frame_at_or_after, timebase_fps
 
 
 CONTRACT_VERSION = "multicam_sync_timeline.v1"
@@ -52,11 +52,73 @@ def _latest_sync_task(tasks: Iterable[object]) -> dict[str, Any] | None:
     candidates = [
         task
         for task in tasks
+        if isinstance(task, dict) and _text(task.get("type")) in {"multicam_sync", "prepare_project", "align_recordings"}
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=_timestamp)
+
+
+def _latest_video_sync_task(tasks: Iterable[object]) -> dict[str, Any] | None:
+    candidates = [
+        task
+        for task in tasks
         if isinstance(task, dict) and _text(task.get("type")) in {"multicam_sync", "prepare_project"}
     ]
     if not candidates:
         return None
     return max(candidates, key=_timestamp)
+
+
+def _resolve_effective_sync_task(
+    task_history: list[object],
+    report: dict[str, Any],
+    sync_file: Path,
+    media_index_ready: bool,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Resolve ``(authoritative_master_task, non_blocking_latest_attempt)``.
+
+    A shadow-staged re-sync or audio-only ``align_recordings`` that is cancelled,
+    interrupted, or failed never invalidates a version-proven completed master
+    already published on disk.
+    """
+    latest_video = _latest_video_sync_task(task_history)
+    latest_any = _latest_sync_task(task_history)
+
+    if latest_video is not None and _text(latest_video.get("status")) in {"queued", "running"}:
+        return latest_video, None
+
+    report_task_id = _text(report.get("sync_task_id"))
+    published_on_disk = (
+        bool(report_task_id)
+        and _text(report.get("status")) == "completed"
+        and _as_dict(report.get("camera_detection")).get("contract_version") == "camera_detection.v2"
+        and sync_file.is_file()
+        and media_index_ready
+    )
+    published_task = next(
+        (
+            row
+            for row in task_history
+            if isinstance(row, dict)
+            and _text(row.get("task_id")) == report_task_id
+            and _text(row.get("status")) == "completed"
+        ),
+        None,
+    ) if published_on_disk else None
+
+    if published_task is not None:
+        latest_attempt: dict[str, Any] | None = None
+        if (
+            latest_any is not None
+            and _text(latest_any.get("task_id")) != report_task_id
+            and _timestamp(latest_any) >= _timestamp(published_task)
+            and _text(latest_any.get("status")) in {"cancelled", "interrupted", "failed"}
+        ):
+            latest_attempt = latest_any
+        return published_task, latest_attempt
+
+    return latest_any, None
 
 
 def _safe_task(task: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -346,7 +408,11 @@ def _recording_triage(
 
         if cand.get("status") != "unverified_candidate" or role.get("sync_eligible") is False:
             triage = "excluded"
-            reason_label = "非同步源（音乐/音效或不可读文件）" if role.get("sync_eligible") is False else "文件无效或无法读取"
+            reason_label = (
+                "空文件无采样"
+                if cand.get("status") == "invalid_or_empty_audio"
+                else "非同步源（音乐/音效或不可读文件）" if role.get("sync_eligible") is False else "文件无效或无法读取"
+            )
         elif mid in placed_ids:
             triage = "locked"
             reason_label = ""
@@ -358,6 +424,17 @@ def _recording_triage(
                 triage = "needs_review"
                 reason = reason or ("low_correlation_margin" if (margin is not None and margin < 0.15) else "quantization_offset")
                 reason_label = "自动对齐裕度较低，建议声相分裂复核" if (margin is not None and margin < 0.15) else "帧量化误差较大，建议复核"
+        elif reason in {"empty_audio_file", "outside_active_camera_coverage", "original_range_outside_master", "duration_channel_or_budget_unsupported"}:
+            triage = "excluded"
+            if reason == "empty_audio_file":
+                reason_label = "空文件无采样"
+            elif reason in {"outside_active_camera_coverage", "original_range_outside_master"}:
+                reason_label = "全段无开机机位画面，已跳过"
+            else:
+                sr = int(cand.get("sample_rate") or 0)
+                sc = int(cand.get("sample_count") or 0)
+                dur_s = (sc / sr) if sr > 0 else 0.0
+                reason_label = f"不足 4 秒短片段（{dur_s:.1f}s），已跳过" if 0 < dur_s < 4.0 else "时长或声道超限，已跳过"
         elif reason in _REVIEW_REASONS:
             triage = "needs_review"
             reason_label = _reason_label(reason)
@@ -394,6 +471,214 @@ def _recording_triage(
                 placement["correlation"] = info["correlation"]
 
     return summary, evidence_summary
+
+
+def _format_master_tc(seconds: float, fps: float) -> str:
+    rate = float(fps) if isinstance(fps, (int, float)) and float(fps) > 0 else 25.0
+    fps_int = max(1, int(round(rate)))
+    total_frames = max(0, int(round(max(0.0, float(seconds or 0.0)) * rate)))
+    ff = total_frames % fps_int
+    total_sec = total_frames // fps_int
+    ss = total_sec % 60
+    mm = (total_sec // 60) % 60
+    hh = total_sec // 3600
+    return f"{hh:02d}:{mm:02d}:{ss:02d}:{ff:02d}"
+
+
+def _build_spot_checks(
+    tracks: list[dict[str, Any]],
+    recordings: dict[str, Any] | None,
+    timebase: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Select a compact 5-minute QC checklist across a multi-thousand-clip master.
+
+    Picks:
+      1. First clip of every shooting day (by explicit clip ``day`` label or >= 4h gaps).
+      2. Mid-day resume points after >= 15min shooting gaps, or evenly distributed
+         multi-camera checkpoints when the master timeline is compacted.
+      3. Lowest-correlation placed external WAVs (or evenly spaced WAV anchors across
+         the timeline when rigid-rod locked without per-clip correlation).
+    """
+    fps = timebase_fps(timebase, 25.0)
+    all_clips: list[tuple[float, float, str, str, str, str, str]] = []
+    for track in tracks:
+        tid = _text(track.get("track_id"))
+        cam = _text(track.get("camera")) or "?"
+        for clip in _as_list(track.get("clips")):
+            start = _number(clip.get("timeline_start"), -1.0)
+            dur = _number(clip.get("duration"), 0.0)
+            if start < 0 or dur <= 0:
+                continue
+            day_label = _text(clip.get("day"))
+            all_clips.append((start, start + dur, tid, cam, _text(clip.get("clip_id")), _text(clip.get("name")), day_label))
+    if not all_clips:
+        return []
+    all_clips.sort(key=lambda item: (item[0], item[3], item[4]))
+
+    # Group overlapping clips into takes/spans; split whenever day label changes or gap > 1s.
+    spans: list[dict[str, Any]] = []
+    cur_start, cur_end = all_clips[0][0], all_clips[0][1]
+    cur_first = all_clips[0]
+    cur_cams = {all_clips[0][3]}
+    cur_day = all_clips[0][6]
+    for item in all_clips[1:]:
+        s, e, _tid, cam, _cid, _name, day_label = item
+        same_day = (not cur_day or not day_label or cur_day == day_label)
+        if same_day and s <= cur_end + 1.0:
+            cur_end = max(cur_end, e)
+            cur_cams.add(cam)
+            if s - cur_first[0] <= 2.0 and cur_first[3] not in {"A", "B"} and cam in {"A", "B"}:
+                cur_first = item
+            if not cur_day and day_label:
+                cur_day = day_label
+        else:
+            spans.append({
+                "start": cur_start,
+                "end": cur_end,
+                "first": cur_first,
+                "cameras": sorted(cur_cams),
+                "day": cur_day,
+            })
+            cur_start, cur_end = s, e
+            cur_first = item
+            cur_cams = {cam}
+            cur_day = day_label
+    spans.append({
+        "start": cur_start,
+        "end": cur_end,
+        "first": cur_first,
+        "cameras": sorted(cur_cams),
+        "day": cur_day,
+    })
+
+    checks: list[dict[str, Any]] = []
+    seen_buckets: set[int] = set()
+
+    def _add_check(
+        kind: str,
+        label: str,
+        detail: str,
+        t_start: float,
+        track_id: str,
+        clip_id: str = "",
+        media_id: str = "",
+    ) -> None:
+        bucket = int(round(t_start / 15.0))
+        if bucket in seen_buckets:
+            return
+        seen_buckets.add(bucket)
+        checks.append({
+            "id": f"{kind}:{len(checks)}",
+            "kind": kind,
+            "label": label,
+            "detail": detail,
+            "timeline_start": round(max(0.0, t_start), 3),
+            "master_tc": _format_master_tc(t_start, fps),
+            "track_id": track_id,
+            "clip_id": clip_id,
+            **({"media_id": media_id} if media_id else {}),
+        })
+
+    # 1. Shooting-day anchors (explicit clip day label changes OR >= 4h gaps)
+    has_day_labels = any(bool(span["day"]) for span in spans)
+    if has_day_labels:
+        seen_days: set[str] = set()
+        for span in spans:
+            day_label = span["day"] or "未分组"
+            if day_label in seen_days:
+                continue
+            seen_days.add(day_label)
+            fc = span["first"]
+            cams = "/".join(span["cameras"][:6])
+            _add_check("day_first", f"{day_label} 开拍", f"{cams} · {fc[5]}", fc[0], fc[2], fc[4])
+    else:
+        day_num = 1
+        f0 = spans[0]["first"]
+        cams0 = "/".join(spans[0]["cameras"][:6])
+        _add_check("day_first", f"第 {day_num} 天开拍", f"{cams0} · {f0[5]}", f0[0], f0[2], f0[4])
+        for prev_span, cur_span in zip(spans, spans[1:]):
+            if cur_span["start"] - prev_span["end"] >= 4 * 3600:
+                day_num += 1
+                fc = cur_span["first"]
+                cams = "/".join(cur_span["cameras"][:6])
+                _add_check("day_first", f"第 {day_num} 天开拍", f"{cams} · {fc[5]}", fc[0], fc[2], fc[4])
+
+    # 2. Largest mid-day resume points (up to 4) or evenly spaced multi-cam checkpoints on compacted masters
+    mid_gaps: list[tuple[float, dict[str, Any]]] = []
+    for prev_span, cur_span in zip(spans, spans[1:]):
+        gap = cur_span["start"] - prev_span["end"]
+        if 15 * 60 <= gap < 4 * 3600:
+            mid_gaps.append((gap, cur_span))
+    if mid_gaps:
+        mid_gaps.sort(key=lambda item: -item[0])
+        for gap_sec, span in mid_gaps[:4]:
+            fc = span["first"]
+            mins = max(1, int(round(gap_sec / 60.0)))
+            cams = "/".join(span["cameras"][:6])
+            _add_check("gap_resume", f"停拍 {mins} 分钟后首条", f"{cams} · {fc[5]}", fc[0], fc[2], fc[4])
+    else:
+        total_dur = max(item[1] for item in all_clips)
+        if total_dur >= 600.0:
+            # Prefer clips near 25%, 50%, 75%, 95% of the compacted master timeline.
+            for frac, title in ((0.25, "中段 25% 抽检"), (0.50, "中段 50% 抽检"), (0.75, "中段 75% 抽检"), (0.95, "全片尾声抽检")):
+                target_t = total_dur * frac
+                nearest = min(all_clips, key=lambda c: (abs(c[0] - target_t), 0 if c[3] in {"A", "B"} else 1))
+                _add_check("gap_resume", title, f"{nearest[3]} 机 · {nearest[5]}", nearest[0], nearest[2], nearest[4])
+
+    # 3. Placed external WAV checkpoints (lowest correlation if scored, else evenly distributed WAV anchors)
+    if isinstance(recordings, dict):
+        placements = _as_list(recordings.get("placements"))
+        ev_by_media = _as_dict(recordings.get("evidence_by_media"))
+        scored_wavs: list[tuple[float, dict[str, Any]]] = []
+        unique_wavs: list[dict[str, Any]] = []
+        seen_wav_ids: set[str] = set()
+        for p in placements:
+            if not isinstance(p, dict):
+                continue
+            mid = _text(p.get("media_id"))
+            if not mid or mid in seen_wav_ids:
+                continue
+            seen_wav_ids.add(mid)
+            unique_wavs.append(p)
+            ev = _as_dict(ev_by_media.get(mid))
+            corr = ev.get("correlation")
+            if isinstance(corr, (int, float)) and math.isfinite(float(corr)):
+                scored_wavs.append((float(corr), p))
+        default_track_id = _text(tracks[0].get("track_id")) if tracks else ""
+        if scored_wavs:
+            scored_wavs.sort(key=lambda item: (item[0], int(item[1].get("at") or 0)))
+            for corr, p in scored_wavs[:4]:
+                t_wav = int(p.get("at") or 0) / fps
+                track_name = _text(p.get("track")) or "WAV"
+                wav_name = _text(p.get("name")) or _text(p.get("media_id"))
+                _add_check(
+                    "low_confidence_wav",
+                    f"录音低置信度抽检 ({corr:.2f})",
+                    f"{track_name} · {wav_name}",
+                    t_wav,
+                    default_track_id,
+                    media_id=_text(p.get("media_id")),
+                )
+        elif unique_wavs:
+            unique_wavs.sort(key=lambda item: int(item.get("at") or 0))
+            step = max(1, len(unique_wavs) // 4)
+            sample_indices = sorted({0, min(len(unique_wavs) - 1, step), min(len(unique_wavs) - 1, step * 2), len(unique_wavs) - 1})
+            for idx in sample_indices[:4]:
+                p = unique_wavs[idx]
+                t_wav = int(p.get("at") or 0) / fps
+                track_name = _text(p.get("track")) or "WAV"
+                wav_name = _text(p.get("name")) or _text(p.get("media_id"))
+                _add_check(
+                    "low_confidence_wav",
+                    f"录音对轨抽检 · {track_name}",
+                    f"{track_name} · {wav_name}",
+                    t_wav,
+                    default_track_id,
+                    media_id=_text(p.get("media_id")),
+                )
+
+    checks.sort(key=lambda item: float(item["timeline_start"]))
+    return checks[:16]
 
 
 def _video_anomalies(tracks: list[dict[str, Any]], triage_summary: dict[str, int] | None) -> dict[str, Any]:
@@ -474,6 +759,7 @@ def sync_recordings(report: dict[str, Any], task_id: str) -> dict[str, Any] | No
             placements.append({
                 "media_id": media_id,
                 "name": Path(_text(row.get("name")).replace(chr(92), "/")).name or media_id,
+                "track": _text(row.get("track")),
                 "at": at, "source": source, "frames": frames,
             })
     candidates = []
@@ -1106,7 +1392,6 @@ def build_sync_timeline(project: Any, tasks: Iterable[object]) -> dict[str, Any]
         }
 
     task_history = list(tasks)
-    latest_task = _latest_sync_task(task_history)
     report_path = config.output_dir / "sync" / "sync_report.json"
     sync_file = config.output_dir / "sync" / "synchronized.fcpxml"
     report = _read_json(report_path)
@@ -1116,7 +1401,11 @@ def build_sync_timeline(project: Any, tasks: Iterable[object]) -> dict[str, Any]
     media_index = getattr(project, "index", None)
     if not isinstance(media_index, dict) or not media_index:
         media_index = _read_json(Path(config.output_dir) / "material_index.json")
-    phase, ready, message = _status_for(latest_task, report, sync_file, bool(media_index.get("clips") or media_index.get("groups")))
+    media_index_ready = bool(media_index.get("clips") or media_index.get("groups"))
+    latest_task, latest_attempt = _resolve_effective_sync_task(
+        task_history, report, sync_file, media_index_ready
+    )
+    phase, ready, message = _status_for(latest_task, report, sync_file, media_index_ready)
     tracks: list[dict[str, Any]] = []
     duration_seconds = 0.0
     cameras: list[str] = []
@@ -1162,6 +1451,7 @@ def build_sync_timeline(project: Any, tasks: Iterable[object]) -> dict[str, Any]
         "ready": ready,
         "message": message,
         "task": _safe_task(latest_task),
+        "latest_attempt": _safe_task(latest_attempt),
         "recordings": recordings,
         "recording_summary": recording_summary,
         "unscanned_root_names": _unscanned_root_names(config, report) if ready else [],
@@ -1172,6 +1462,7 @@ def build_sync_timeline(project: Any, tasks: Iterable[object]) -> dict[str, Any]
         "timebase": timebase,
         "review_gaps": _review_gaps(tracks, timebase),
         "anomalies": _video_anomalies(tracks, (recordings or {}).get("triage_summary")),
+        "spot_checks": _build_spot_checks(tracks, recordings, timebase) if ready else [],
         "previous_master": previous,
         "offset_revision": offsets["revision"],
         "offset_history": offsets["history"][-10:],
@@ -1234,11 +1525,41 @@ def _build_preflight_checks(
         checks.append({"code": "unknown_camera", "level": "warn", "label": "未分类机位", "message": f"有 {unknown_count} 条视频未识别机位，建议先在素材库归类。"})
 
     rec_summary = _as_dict(timeline.get("recording_summary"))
+    rec_data = _as_dict(timeline.get("recordings"))
+    triage = _as_dict(rec_data.get("triage_summary"))
     rec_status = _text(rec_summary.get("status"))
+    placed_segments = int(rec_summary.get("placed_count", 0) or 0)
+    placed_files = len({
+        _text(p.get("media_id"))
+        for p in _as_list(rec_data.get("placements"))
+        if isinstance(p, dict) and _text(p.get("media_id"))
+    })
+    actionable_unmatched = int(triage.get("unmatched", 0) or 0)
+    actionable_review = int(triage.get("needs_review", 0) or 0)
+    expected_excluded = int(triage.get("excluded", 0) or 0)
     if rec_status == "confirmed":
-        checks.append({"code": "recordings", "level": "pass", "label": "独立录音", "message": f"{rec_summary.get('placed_count', 0)} 段独立 WAV 已全部对齐。"})
+        checks.append({
+            "code": "recordings",
+            "level": "pass",
+            "label": "独立录音",
+            "message": f"{placed_files or placed_segments} 条独立 WAV 已全部对齐（共 {placed_segments} 段）。",
+        })
+    elif rec_status == "partial" and placed_files > 0 and actionable_unmatched == 0 and actionable_review == 0:
+        skip_note = f"；另有 {expected_excluded} 条为空文件、不足 4 秒碎片或无开机画面，已安全跳过" if expected_excluded > 0 else ""
+        checks.append({
+            "code": "recordings",
+            "level": "pass",
+            "label": "独立录音",
+            "message": f"{placed_files} 条有效独立 WAV 已全部上轨（共 {placed_segments} 段）{skip_note}。",
+        })
     elif rec_status in {"partial", "unconfirmed"}:
-        checks.append({"code": "recordings", "level": "warn", "label": "独立录音", "message": f"尚有 {rec_summary.get('unplaced_count', 0)} 条独立 WAV 未上轨，机内参考声不替代原录音。"})
+        remaining = actionable_unmatched + actionable_review if rec_status == "partial" else int(rec_summary.get("unplaced_count", 0) or 0)
+        checks.append({
+            "code": "recordings",
+            "level": "warn",
+            "label": "独立录音",
+            "message": f"尚有 {remaining} 条独立 WAV 待核对或未上轨，机内参考声不替代原录音。",
+        })
 
     if stale:
         checks.append({"code": "offset_sync", "level": "warn", "label": "版本一致性", "message": "已有人工偏移或新确认录音，请重新生成后再导入剪辑软件。"})
@@ -1271,10 +1592,10 @@ def build_sync_delivery_artifacts(project: Any, tasks: Iterable[object]) -> dict
     output = Path(config.output_dir)
     task_history = list(tasks)
     report = _read_json(output / "sync" / "sync_report.json")
-    task = _latest_sync_task(task_history)
     timeline = build_sync_timeline(project, task_history)
     index_ready = _media_index_ready(config)
     synced_file = output / "sync" / "synchronized.fcpxml"
+    task, _latest_attempt = _resolve_effective_sync_task(task_history, report, synced_file, index_ready)
     phase, ready, _message = _status_for(task, report, synced_file, index_ready)
     ready = bool(getattr(config, "is_media_directory", False)) and ready and phase == "completed"
 
@@ -1414,6 +1735,22 @@ def build_sync_delivery_artifacts(project: Any, tasks: Iterable[object]) -> dict
                 receipt=receipt_summary,
             ),
         })
+    from .nle_delivery.sync_audio_delivery import AUDIT_CSV_FILENAME
+
+    audit_csv_path = ""
+    for item in (*files[1:], davinci_item):
+        lp = _text(item.get("local_path"))
+        if not lp:
+            continue
+        cand_csv = Path(lp).parent / AUDIT_CSV_FILENAME
+        if cand_csv.is_file():
+            audit_csv_path = str(cand_csv)
+            break
+    if not audit_csv_path:
+        fallback_csv = Path(config.output_dir) / "sync" / AUDIT_CSV_FILENAME
+        if fallback_csv.is_file():
+            audit_csv_path = str(fallback_csv)
+
     rebuild_candidates = [
         row for row in task_history if isinstance(row, dict) and _text(row.get("type")) == "sync_delivery_rebuild"
     ]
@@ -1428,6 +1765,7 @@ def build_sync_delivery_artifacts(project: Any, tasks: Iterable[object]) -> dict
         "sync_task_id": sync_task_id,
         "offset_revision": offset_revision,
         "recording_alignment_revision": recording_alignment_revision,
+        "recording_audit_csv_path": audit_csv_path,
         "delivery_state": "stale" if any_standard_stale else "current",
         "stale_reasons": stale_reasons if any_standard_stale else [],
         "rebuild_task": latest_rebuild,

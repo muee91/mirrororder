@@ -382,7 +382,9 @@ class TaskManager:
                 if result.get("status") == "completed":
                     result["analysis"] = self._post_sync_analysis(project_id, config, task)
             elif task["type"] == "align_recordings":
-                self._update(config, task_id, stage="sync", message="正在盘点并对齐独立录音")
+                self._update(config, task_id, stage="sync", message="正在重新对齐同期录音")
+                from .multicam_sync_engine import run_recording_alignment_only
+
                 result = run_recording_alignment_only(
                     config,
                     self._task_message_reporter(config, task_id),
@@ -392,6 +394,7 @@ class TaskManager:
                     cancel_requested=lambda: self._cancel_requested(config, task_id),
                     workspace_id=self.workspace_id,
                     project_id=project_id,
+                    sync_task_id=task_id,
                 )
             elif task["type"] == "incremental_analyze":
                 self._update(config, task_id, stage="analysis")
@@ -415,7 +418,9 @@ class TaskManager:
                 if result.get("cancelled"):
                     self._update(config, task_id, status="cancelled", stage="cancelled", result=result, message="任务已取消")
                     return
-                if result.get("transcribed") and _analysis_inputs_available(config):
+                if result.get("scope") == "project_takes":
+                    pass
+                elif result.get("transcribed") and _analysis_inputs_available(config):
                     self._update(config, task_id, stage="analysis")
                     affected = set(str(value) for value in task.get("affected_group_ids", []) if value)
                     result["analysis"] = analyze(
@@ -489,16 +494,242 @@ class TaskManager:
         result["model"] = automation.get("model", {})
         return result
 
+    def _transcribe_project_takes(
+        self,
+        config: ProjectConfig,
+        task: dict[str, Any],
+        index: dict[str, Any],
+        requested_group_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        from .aligned_audio_asr import AlignedWavIndex
+        from .asr_runtime import script_asr_prompt
+        from .semantic_index import ProjectSemanticIndexer
+
+        project_id = str(task.get("project_id", "") or "")
+        task_id = str(task.get("task_id", "") or "")
+        if not self.workspace_id:
+            raise ValueError("任务缺少工作区身份，无法读取本机素材绑定")
+
+        raw_groups = [g for g in index.get("groups", []) if isinstance(g, dict) and g.get("group_id")]
+        if not raw_groups:
+            raise ValueError("项目尚未生成 Take 分组索引，请先完成同步或导入素材")
+        if requested_group_ids:
+            wanted = {str(value) for value in requested_group_ids if str(value)}
+            groups = [g for g in raw_groups if str(g.get("group_id")) in wanted]
+            if not groups:
+                raise ValueError("存在未知 group_id")
+        else:
+            groups = sorted(raw_groups, key=lambda item: (float(item.get("start", 0) or 0), str(item.get("group_id", ""))))
+
+        runtime = ASRRuntime.from_config(config)
+        if not runtime.enabled:
+            raise ValueError("当前项目 ASR backend=cache，不能主动转写")
+        runtime.cancelled = lambda: self._cancel_requested(config, task_id)
+        store = TranscriptStore(config.transcript_dir)
+        read_store = TranscriptStore(config.transcript_dir, create=False)
+
+        device_store = DeviceMediaStore()
+        snapshot = device_store.project_snapshot(self.workspace_id, project_id)
+        aligned_wav_index = AlignedWavIndex.load(config, self.workspace_id, project_id, device_store, snapshot)
+        priority = tuple(str(c).upper() for c in (getattr(config, "asr_camera_priority", ("B", "C", "A")) or ("B", "C", "A")))
+        camera_rank = {cam: idx for idx, cam in enumerate(priority)}
+
+        total_takes = len(groups)
+        cached_group_ids: list[str] = []
+        missing_media_takes = 0
+        # Deduplicate physical files shared across split Takes so each physical source is transcribed once.
+        # Each entry stores: (dedup_key, clip, covered_groups, master_start, master_end)
+        pending_clips: list[list[Any]] = []
+        key_to_slot: dict[str, int] = {}
+
+        for group in groups:
+            group_id = str(group.get("group_id", ""))
+            members = [m for m in group.get("members", []) if isinstance(m, dict)]
+            members.sort(
+                key=lambda row: (
+                    camera_rank.get(str(row.get("camera", "") or "").upper(), 99),
+                    -float(row.get("duration", 0) or 0),
+                    str(row.get("clip_id", "") or ""),
+                )
+            )
+            already_cached = False
+            chosen_clip: Clip | None = None
+            for member in members:
+                media_path = device_store.resolve_from_snapshot(snapshot, member)
+                probe_clip = _clip_from_index(member, media_path or str(member.get("media_path", "") or ""))
+                cached = read_store.load(probe_clip, require_identity=True)
+                if cached is not None and not cached.error:
+                    already_cached = True
+                    break
+                if chosen_clip is None and media_path:
+                    chosen_clip = probe_clip
+            if already_cached:
+                cached_group_ids.append(group_id)
+                continue
+            if chosen_clip is None:
+                missing_media_takes += 1
+                continue
+            dedup_key = chosen_clip.media_id or chosen_clip.clip_id
+            file_master_start = max(0.0, float(chosen_clip.timeline_start) - float(chosen_clip.source_start))
+            file_master_end = max(
+                float(chosen_clip.timeline_end),
+                file_master_start + float(chosen_clip.source_end or (chosen_clip.source_start + chosen_clip.duration)),
+            )
+            if dedup_key in key_to_slot:
+                slot = pending_clips[key_to_slot[dedup_key]]
+                slot[2].append(group_id)
+                slot[3] = min(slot[3], file_master_start)
+                slot[4] = max(slot[4], file_master_end)
+            else:
+                key_to_slot[dedup_key] = len(pending_clips)
+                pending_clips.append([dedup_key, chosen_clip, [group_id], file_master_start, file_master_end])
+
+        done_takes = len(cached_group_ids)
+        wav_hint = "（优先使用已对齐无线麦 WAV）" if aligned_wav_index.available else ""
+        self._update(
+            config,
+            task_id,
+            stage="asr",
+            progress={"done": done_takes, "total": total_takes},
+            message=f"准备转写 {total_takes - done_takes} 个 Take{wav_hint}（已缓存 {done_takes}/{total_takes}）",
+        )
+
+        def _flush_speech_index(group_batch: list[str]) -> None:
+            if not group_batch:
+                return
+            try:
+                ProjectSemanticIndexer(self.workspace_id, project_id, config).refresh(
+                    group_ids=list(dict.fromkeys(group_batch)),
+                    sources=["speech"],
+                )
+            except Exception:
+                pass
+
+        # Ensure previously cached transcripts are searchable immediately.
+        if cached_group_ids:
+            _flush_speech_index(cached_group_ids)
+
+        prompt = script_asr_prompt(config.script)
+        completed: list[dict[str, Any]] = []
+        failed: list[dict[str, str]] = []
+        batch_groups: list[str] = []
+        newly_done_takes = 0
+        aligned_wav_clips = 0
+
+        with tempfile.TemporaryDirectory(prefix="mirrororder_aligned_asr_") as wav_temp_root:
+            wav_temp_dir = Path(wav_temp_root)
+            for _dedup_key, clip, covered_groups, master_start, master_end in pending_clips:
+                if self._cancel_requested(config, task_id):
+                    _flush_speech_index(batch_groups)
+                    return {
+                        "scope": "project_takes",
+                        "transcribed": completed,
+                        "newly_transcribed_takes": newly_done_takes,
+                        "aligned_wav_clips": aligned_wav_clips,
+                        "cached_takes": len(cached_group_ids),
+                        "missing_media_takes": missing_media_takes,
+                        "failed_count": len(failed),
+                        "total_takes": total_takes,
+                        "cancelled": True,
+                        "device_local_media": True,
+                        "asr": runtime.public(),
+                    }
+                prepared_audio = None
+                try:
+                    if aligned_wav_index.available and master_end > master_start:
+                        prepared_audio = aligned_wav_index.prepare_window_wav(
+                            master_start,
+                            master_end,
+                            wav_temp_dir,
+                        )
+                    target_clip = replace(clip, media_path=str(prepared_audio.wav_path)) if prepared_audio else clip
+                    transcript = runtime.transcribe(target_clip, store, prompt)
+                    if prepared_audio is not None:
+                        aligned_wav_clips += 1
+                        track_tag = ",".join(prepared_audio.tracks)
+                        tagged_backend = f"{transcript.backend} [aligned_wav:{track_tag}]"
+                        raw_segments = [
+                            {"start": seg.start, "end": seg.end, "text": seg.text}
+                            for seg in transcript.segments
+                        ]
+                        store.write(clip, transcript.text, raw_segments, backend=tagged_backend, error=transcript.error)
+                    completed.append({
+                        "clip_id": clip.clip_id,
+                        "media_id": clip.media_id,
+                        "group_ids": covered_groups,
+                        "has_text": bool(transcript.text.strip()),
+                        "audio_source": "aligned_wav" if prepared_audio is not None else "camera_audio",
+                        **({"audio_tracks": list(prepared_audio.tracks)} if prepared_audio is not None else {}),
+                    })
+                    batch_groups.extend(covered_groups)
+                    newly_done_takes += len(covered_groups)
+                except ResourceCancelled:
+                    _flush_speech_index(batch_groups)
+                    return {
+                        "scope": "project_takes",
+                        "transcribed": completed,
+                        "newly_transcribed_takes": newly_done_takes,
+                        "aligned_wav_clips": aligned_wav_clips,
+                        "cached_takes": len(cached_group_ids),
+                        "missing_media_takes": missing_media_takes,
+                        "failed_count": len(failed),
+                        "total_takes": total_takes,
+                        "cancelled": True,
+                        "device_local_media": True,
+                        "asr": runtime.public(),
+                    }
+                except Exception as error:
+                    failed.append({"clip_id": clip.clip_id, "error": str(error)[:200]})
+                finally:
+                    if prepared_audio is not None:
+                        prepared_audio.wav_path.unlink(missing_ok=True)
+                done_takes += len(covered_groups)
+                source_suffix = f" · 对齐 WAV {aligned_wav_clips}" if aligned_wav_clips else ""
+                self._update(
+                    config,
+                    task_id,
+                    progress={"done": min(done_takes, total_takes), "total": total_takes},
+                    message=f"已转写 {min(done_takes, total_takes)}/{total_takes} 个 Take（本轮新增 {newly_done_takes}{source_suffix}）",
+                )
+                if len(batch_groups) >= 8:
+                    _flush_speech_index(batch_groups)
+                    batch_groups.clear()
+
+        _flush_speech_index(batch_groups)
+        return {
+            "scope": "project_takes",
+            "transcribed": completed,
+            "newly_transcribed_takes": newly_done_takes,
+            "aligned_wav_clips": aligned_wav_clips,
+            "cached_takes": len(cached_group_ids),
+            "missing_media_takes": missing_media_takes,
+            "failed_count": len(failed),
+            "total_takes": total_takes,
+            "cancelled": False,
+            "device_local_media": True,
+            "asr": runtime.public(),
+        }
+
     def _transcribe(self, config: ProjectConfig, task: dict[str, Any]) -> dict[str, Any]:
-        clip_ids = task.get("targets", {}).get("clip_ids", [])
+        targets = task.get("targets", {}) if isinstance(task.get("targets"), dict) else {}
+        scope = str(targets.get("scope", "") or "").strip()
+        clip_ids = targets.get("clip_ids", [])
+        group_ids = targets.get("group_ids", [])
+        index = _read_json(config.output_dir / "material_index.json", {})
+        if not isinstance(index, dict):
+            raise ValueError("项目尚未生成素材索引")
+        if scope == "project_takes" or (not clip_ids and (isinstance(group_ids, list) and group_ids or not targets)):
+            return self._transcribe_project_takes(
+                config,
+                task,
+                index,
+                requested_group_ids=[str(v) for v in group_ids if str(v)] if isinstance(group_ids, list) and group_ids else None,
+            )
         if not isinstance(clip_ids, list) or not clip_ids:
             raise ValueError("transcribe 需要非空 clip_ids")
         requested = {str(value) for value in clip_ids if str(value)}
         if len(requested) > 12:
             raise ValueError("一次最多转写12条素材")
-        index = _read_json(config.output_dir / "material_index.json", {})
-        if not isinstance(index, dict):
-            raise ValueError("项目尚未生成素材索引")
         by_id = {str(item.get("clip_id")): item for item in index.get("clips", []) if isinstance(item, dict) and item.get("clip_id")}
         unknown = requested - set(by_id)
         if unknown:

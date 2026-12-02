@@ -47,6 +47,7 @@ function evidenceCard(host: HostConnection, projectId: string, occurrence: Visua
 function qualityTags(row: IdentityRow): Array<{ label: string; tone: "warn" | "muted" }> {
   if (row.kind !== "face") return [];
   const tags: Array<{ label: string; tone: "warn" | "muted" }> = [];
+  if (row.example?.is_static_prop === true) tags.push({ label: "疑似画作/道具", tone: "warn" });
   if (row.example?.is_monochrome === true) tags.push({ label: "疑似照片", tone: "warn" });
   if (row.example?.is_blurry === true) tags.push({ label: "较模糊", tone: "warn" });
   if (row.example?.is_low_res === true) tags.push({ label: "画质过小", tone: "warn" });
@@ -157,10 +158,18 @@ export function IdentityWorkbench({ baseUrl, projectId, onOpenOccurrence }: Prop
   const isBlurryUnconfirmed = (row: IdentityRow) => {
     if (row.kind !== "face" || row.confirmed || dispositionOf(row) !== "active") return false;
     const ex = row.example;
-    if (ex?.is_blurry === true || ex?.is_monochrome === true || ex?.is_low_res === true || ex?.is_eyes_closed === true) {
+    if (
+      ex?.is_static_prop === true ||
+      ex?.is_blurry === true ||
+      ex?.is_monochrome === true ||
+      ex?.is_low_res === true ||
+      ex?.is_eyes_closed === true
+    ) {
       return true;
     }
-    const albumMatched = row.suggested_role_source === "cast_album";
+    const albumMatched =
+      row.suggested_role_source === "cast_album" &&
+      Number(row.suggested_role_confidence || 0) >= 0.55;
     if (!albumMatched && Number(row.take_count || 0) <= 1) return true;
     if (!albumMatched && Number(row.take_count || 0) <= 2 && ex?.is_profile_only === true) return true;
     return false;
@@ -350,20 +359,28 @@ export function IdentityWorkbench({ baseUrl, projectId, onOpenOccurrence }: Prop
     ids: string[],
     disposition: "active" | "extra" | "ignored",
     role = "",
+    confirmed?: boolean,
   ): Promise<void> {
     if (!ids.length || anyBusy) return;
     setBusy(true);
-    setMessage("正在批量更新人物分类…");
+    setMessage(confirmed === false ? "正在退回「待整理」…" : "正在批量更新人物分类…");
     try {
-      await client.batchIdentityDisposition(projectId, { identityIds: ids, disposition, roleName: role });
+      await client.batchIdentityDisposition(projectId, {
+        identityIds: ids,
+        disposition,
+        roleName: role,
+        ...(typeof confirmed === "boolean" ? { confirmed } : {}),
+      });
       setCheckedIds(new Set());
       await reload();
       setMessage(
-        disposition === "ignored"
-          ? `已批量忽略 ${ids.length} 条废人脸`
-          : disposition === "extra"
-            ? `已批量标为群演 (${ids.length})`
-            : `已批量恢复 ${ids.length} 条人物`,
+        confirmed === false
+          ? `已退回「待整理」(${ids.length})`
+          : disposition === "ignored"
+            ? `已批量忽略 ${ids.length} 条废人脸`
+            : disposition === "extra"
+              ? `已批量标为群演 (${ids.length})`
+              : `已批量恢复 ${ids.length} 条人物`,
       );
     } catch (error) {
       setMessage(errorMessage(error));
@@ -437,7 +454,7 @@ export function IdentityWorkbench({ baseUrl, projectId, onOpenOccurrence }: Prop
 
   const suspectIds = useMemo(
     () => visibleRows
-      .filter((row) => row.kind === "face" && !row.confirmed && (row.example?.is_monochrome === true || row.example?.is_blurry === true))
+      .filter((row) => row.kind === "face" && !row.confirmed && (row.example?.is_static_prop === true || row.example?.is_monochrome === true || row.example?.is_blurry === true))
       .map((row) => row.identity_id),
     [visibleRows],
   );
@@ -904,14 +921,26 @@ export function IdentityWorkbench({ baseUrl, projectId, onOpenOccurrence }: Prop
                       </div>
                       {!isIgnoredView ? (
                         <div className="identity-triage-ghost-row" onClick={(e) => e.stopPropagation()}>
-                          <button
-                            type="button"
-                            className="identity-triage-ghost"
-                            disabled={anyBusy}
-                            onClick={() => void runBatchDisposition([row.identity_id], isExtraView ? "active" : "extra", isExtraView ? "" : "群演")}
-                          >
-                            {isExtraView ? "取消群演" : "群演"}
-                          </button>
+                          {row.confirmed && dispositionOf(row) === "active" ? (
+                            <button
+                              type="button"
+                              className="identity-triage-ghost"
+                              disabled={anyBusy}
+                              title="撤销角色标签，重新放回「待整理」"
+                              onClick={() => void runBatchDisposition([row.identity_id], "active", "", false)}
+                            >
+                              退回待整理
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="identity-triage-ghost"
+                              disabled={anyBusy}
+                              onClick={() => void runBatchDisposition([row.identity_id], isExtraView ? "active" : "extra", isExtraView ? "" : "群演", isExtraView ? false : undefined)}
+                            >
+                              {isExtraView ? "退回待整理" : "群演"}
+                            </button>
+                          )}
                           <span className="identity-triage-ghost-sep" aria-hidden="true" />
                           <button
                             type="button"
@@ -1088,14 +1117,52 @@ export function IdentityWorkbench({ baseUrl, projectId, onOpenOccurrence }: Prop
                             ? "演员相册匹配"
                             : suggestion.source === "visual_match"
                               ? "与已确认人脸高度相似"
-                              : "台词共现推测（请核对画面）"}
+                              : suggestion.source === "scene_cast_elimination"
+                                ? "同场演员排除推测（请核对画面）"
+                                : "台词共现推测（请核对画面）"}
                         </span>
                         <strong>{suggestion.role_name}</strong>
-                        <small>基于 {suggestion.supporting_takes} 个 Take · 匹配 {confidenceLabel(suggestion.confidence)}</small>
+                        <small>
+                          基于 {suggestion.supporting_takes} 个 Take · 匹配 {confidenceLabel(suggestion.confidence)}
+                          {selected.co_actors && selected.co_actors.length > 0
+                            ? ` · 常同场：${selected.co_actors.slice(0, 3).map((a) => `${a.role_name}(${a.takes})`).join("、")}`
+                            : ""}
+                        </small>
                       </div>
                       <button type="button" disabled={anyBusy} onClick={() => void quickAssignRole([selected.identity_id], suggestion.role_name)}>
                         确认是“{suggestion.role_name}”
                       </button>
+                    </section>
+                  ) : !selected.confirmed && ((selected.role_candidates?.length ?? 0) > 0 || (selected.co_actors?.length ?? 0) > 0) ? (
+                    <section className="identity-suggestion is-ambiguous" aria-label="同场演员与台词参考角色">
+                      <div>
+                        <span>
+                          {(selected.role_candidates?.length ?? 0) > 0
+                            ? "同场演员与台词参考（请核对画面）"
+                            : "同场已确认演员线索（可用于对照剧本场次）"}
+                        </span>
+                        {selected.co_actors && selected.co_actors.length > 0 ? (
+                          <small>
+                            常同场：{selected.co_actors.slice(0, 4).map((a) => `${a.role_name} (${a.takes} Take)`).join(" · ")}
+                          </small>
+                        ) : null}
+                        {(selected.role_candidates?.length ?? 0) > 0 ? (
+                          <div className="identity-inspector-quick-roles">
+                            {selected.role_candidates!.slice(0, 3).map((cand) => (
+                              <button
+                                key={`${cand.role_name}-${cand.source}`}
+                                type="button"
+                                className="secondary"
+                                disabled={anyBusy}
+                                title={`基于 ${cand.supporting_takes} 个 Take · 匹配 ${confidenceLabel(cand.confidence)}`}
+                                onClick={() => void quickAssignRole([selected.identity_id], cand.role_name)}
+                              >
+                                {cand.role_name} {confidenceLabel(cand.confidence)}
+                              </button>
+                            ))}
+                          </div>
+                        ) : null}
+                      </div>
                     </section>
                   ) : null}
 
@@ -1195,11 +1262,22 @@ export function IdentityWorkbench({ baseUrl, projectId, onOpenOccurrence }: Prop
                 <footer className="identity-confirm-bar">
                   <div className="identity-confirm-secondary">
                     {dispositionOf(selected) === "ignored" ? (
-                      <button type="button" className="secondary" disabled={anyBusy} onClick={() => void confirm(roleName, "active")}>
-                        恢复显示
+                      <button type="button" className="secondary" disabled={anyBusy} onClick={() => void runBatchDisposition([selected.identity_id], "active", "", false)}>
+                        退回待整理
                       </button>
                     ) : (
                       <>
+                        {selected.confirmed || dispositionOf(selected) !== "active" ? (
+                          <button
+                            type="button"
+                            className="secondary"
+                            disabled={anyBusy}
+                            title="撤销已归类的角色或群演标签，重新放回「待整理」"
+                            onClick={() => void runBatchDisposition([selected.identity_id], "active", "", false)}
+                          >
+                            退回待整理
+                          </button>
+                        ) : null}
                         <button type="button" className="secondary" disabled={anyBusy} onClick={() => void confirm(roleName || "群演", "extra")}>
                           群演
                         </button>

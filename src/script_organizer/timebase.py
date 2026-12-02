@@ -176,6 +176,19 @@ def _material_index_timebase(index_path: Path) -> dict[str, Any] | None:
     }
 
 
+def timebase_fps(tb: dict[str, Any] | None, default: float = 25.0) -> float:
+    """Extract float FPS from a timebase payload (numerator/denominator or fps)."""
+    if isinstance(tb, dict):
+        num = tb.get("numerator")
+        den = tb.get("denominator")
+        if isinstance(num, (int, float)) and isinstance(den, (int, float)) and float(num) > 0 and float(den) > 0:
+            return float(num) / float(den)
+        fps = tb.get("fps")
+        if isinstance(fps, (int, float)) and float(fps) > 0:
+            return float(fps)
+    return float(default)
+
+
 def project_timebase(config: Any) -> dict[str, Any]:
     """Resolve a project editing timebase, failing closed when it is not proven."""
     source = getattr(config, "fcpxml", None)

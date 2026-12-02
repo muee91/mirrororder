@@ -112,7 +112,9 @@ def install_device_model_runtime() -> None:
                 if parts == ["api", "v1", "assistant", "paper-slate-ocr"]:
                     self._local_only()
                     try:
-                        payload = extract_paper_slate_photo_candidates(web_server._body(self))
+                        payload = extract_paper_slate_photo_candidates(
+                            web_server._body(self, max_bytes=32 * 1024 * 1024)
+                        )
                     except ValueError as error:
                         raise web_server.ApiError(HTTPStatus.BAD_REQUEST, str(error)) from error
                     self._send_json(payload)

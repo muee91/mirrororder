@@ -874,7 +874,7 @@ def _parts(path: str) -> list[str]:
     return [part for part in path.split("/") if part]
 
 
-def _body(handler: BaseHTTPRequestHandler) -> dict[str, Any]:
+def _body(handler: BaseHTTPRequestHandler, *, max_bytes: int = 1024 * 1024) -> dict[str, Any]:
     cached = getattr(handler, "_parsed_json_body", None)
     if isinstance(cached, dict):
         return cached
@@ -884,7 +884,7 @@ def _body(handler: BaseHTTPRequestHandler) -> dict[str, Any]:
         raise ApiError(HTTPStatus.BAD_REQUEST, "无效请求长度") from error
     if length < 0:
         raise ApiError(HTTPStatus.BAD_REQUEST, "无效请求长度")
-    if length > 1024 * 1024:
+    if length > max(1024, int(max_bytes)):
         raise ApiError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "请求过大")
     try:
         payload = json.loads(handler.rfile.read(length).decode("utf-8"))
@@ -1155,6 +1155,36 @@ def make_handler(service: WorkspaceService, web_root: Path):
                 self._send_json(result)
                 return
             project = service.project(project_id)
+            if rest == ["slate-source"]:
+                self._local_only()
+                payload = _body(self, max_bytes=64 * 1024 * 1024)
+                from .slate_ocr_runtime import attach_project_slate_source
+
+                try:
+                    attached = attach_project_slate_source(
+                        project.config,
+                        project_id=project_id,
+                        source_dir=str(payload.get("source_dir", "") or ""),
+                        images=payload.get("images") if isinstance(payload.get("images"), list) else None,
+                        pdf_base64=str(payload.get("pdf_base64", "") or ""),
+                        filename=str(payload.get("filename", "") or ""),
+                    )
+                except ValueError as error:
+                    raise ApiError(HTTPStatus.BAD_REQUEST, str(error)) from error
+                current_service = getattr(service, "current", service)
+                if hasattr(current_service, "_projects"):
+                    current_service._projects.pop(project_id, None)
+                if payload.get("auto_start", True):
+                    task = service.tasks.submit(
+                        project_id,
+                        "slate_ocr",
+                        {},
+                        str(payload.get("idempotency_key", "") or f"slate-source:{project_id}:{attached.get('pages_total', 0)}:{int(time.time() * 1000)}"),
+                        str(payload.get("actor", "desktop-v2") or "desktop-v2"),
+                    )
+                    attached["task"] = task
+                self._send_json(attached, HTTPStatus.ACCEPTED if "task" in attached else HTTPStatus.OK)
+                return
             payload = _body(self)
             if rest == ["review"]:
                 self._require_host_local()

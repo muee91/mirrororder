@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -117,13 +118,77 @@ class IdentityIndexer(_IdentityIndexerV2):
     def _state_version(self, kind: str) -> str:
         if kind == "face":
             return (
-                "face-v5-adaface-tracks|" + FACE_DETECTOR.sha256[:12] + "|" + FACE_RECOGNIZER.sha256[:12]
-                + f"|{self.identity_profile_id}|{self.face_threshold:.3f}|{self.frames_per_camera}|scrfd-w600k-tta"
+                "face-v6-adaface-tracks|" + FACE_DETECTOR.sha256[:12] + "|" + FACE_RECOGNIZER.sha256[:12]
+                + f"|{self.identity_profile_id}|{self.face_threshold:.3f}|{self.frames_per_camera}|scrfd-ort-w600k-tta"
             )
         return (
             "speaker-v3-global|" + SPEAKER_SEGMENTER.sha256[:12] + "|" + SPEAKER_EMBEDDER.sha256[:12]
             + f"|{self.identity_profile_id}|{self.speaker_threshold:.3f}"
         )
+
+    def _next_candidate_number(self, kind: str, connection: Any | None = None) -> int:
+        prefix = "人物候选 " if kind == "face" else "声音候选 "
+        pattern = re.compile(rf"^{re.escape(prefix)}(\d+)$")
+
+        def _scan(conn: Any) -> int:
+            rows = conn.execute(
+                "SELECT label FROM identities WHERE project_id=? AND kind=?",
+                (self.project_id, kind),
+            ).fetchall()
+            max_num = 0
+            for r in rows:
+                m = pattern.match(str(r["label"] or "").strip())
+                if m:
+                    max_num = max(max_num, int(m.group(1)))
+            return max(max_num, len(rows)) + 1
+
+        if connection is not None:
+            return _scan(connection)
+        with self.database.connection() as conn:
+            return _scan(conn)
+
+    def _deduplicate_auto_labels(self, kind: str, connection: Any) -> None:
+        """Ensure unconfirmed auto-clustered identities never share duplicate labels."""
+        prefix = "人物候选 " if kind == "face" else "声音候选 "
+        pattern = re.compile(rf"^{re.escape(prefix)}(\d+)$")
+        rows = connection.execute(
+            """
+            SELECT i.identity_id, i.label, i.metadata_json,
+                   COUNT(o.observation_id) AS obs_cnt
+            FROM identities AS i
+            LEFT JOIN identity_observations AS o
+              ON o.project_id=i.project_id AND o.identity_id=i.identity_id
+            WHERE i.project_id=? AND i.kind=?
+            GROUP BY i.identity_id
+            ORDER BY obs_cnt DESC, i.created_at, i.identity_id
+            """,
+            (self.project_id, kind),
+        ).fetchall()
+        max_num = 0
+        for r in rows:
+            m = pattern.match(str(r["label"] or "").strip())
+            if m:
+                max_num = max(max_num, int(m.group(1)))
+        seen_labels: set[str] = set()
+        now = _now()
+        for r in rows:
+            lbl = str(r["label"] or "").strip()
+            if not lbl:
+                continue
+            meta = _json_object(r["metadata_json"])
+            if bool(meta.get("human_confirmed")):
+                seen_labels.add(lbl)
+                continue
+            if lbl in seen_labels and pattern.match(lbl):
+                max_num += 1
+                new_lbl = f"{prefix}{max_num:02d}"
+                connection.execute(
+                    "UPDATE identities SET label=?, updated_at=? WHERE project_id=? AND identity_id=?",
+                    (new_lbl, now, self.project_id, str(r["identity_id"])),
+                )
+                seen_labels.add(new_lbl)
+            else:
+                seen_labels.add(lbl)
 
     def _assign(
         self,
@@ -142,21 +207,33 @@ class IdentityIndexer(_IdentityIndexerV2):
             )
             connection.commit()
 
-        created = self._identity_count(kind)
+        next_num = self._next_candidate_number(kind)
         written = 0
+        assigned_in_camera: dict[str, set[str]] = {}
         for observation in observations:
             vector = _normalize(observation.get("embedding", []))
             if not vector:
                 continue
+            obs_meta = observation.get("metadata") if isinstance(observation.get("metadata"), dict) else {}
+            cam = str(obs_meta.get("camera", "") or "?")
+            cam_used = assigned_in_camera.setdefault(cam, set())
 
             best_id = ""
             best_score = -1.0
+            centroid_floor = max(0.32, float(threshold) - 0.04)
+            is_high_dim = len(vector) >= 256
+            cam_override = 0.66 if is_high_dim else 0.78
             for identity_id, vectors in clusters.items():
-                score = (
-                    _prototype_similarity(vector, vectors)
-                    if kind == "face"
-                    else _cosine(vector, _centroid(vectors))
-                )
+                if kind == "face":
+                    centre = _centroid(vectors)
+                    cent_sim = _cosine(vector, centre) if centre else -1.0
+                    if cent_sim < centroid_floor:
+                        continue
+                    score = _prototype_similarity(vector, vectors)
+                    if identity_id in cam_used and cent_sim < cam_override:
+                        continue
+                else:
+                    score = _cosine(vector, _centroid(vectors))
                 if score > best_score:
                     best_id, best_score = identity_id, score
 
@@ -165,8 +242,8 @@ class IdentityIndexer(_IdentityIndexerV2):
                 best_id = f"{kind}_{digest}"
                 if best_id not in clusters:
                     if not self._identity_exists(best_id, kind):
-                        created += 1
-                        label = ("人物候选 " if kind == "face" else "声音候选 ") + f"{created:02d}"
+                        label = ("人物候选 " if kind == "face" else "声音候选 ") + f"{next_num:02d}"
+                        next_num += 1
                         self.database.upsert_identity(
                             self.project_id,
                             identity_id=best_id,
@@ -182,7 +259,8 @@ class IdentityIndexer(_IdentityIndexerV2):
                 best_score = 1.0
 
             clusters.setdefault(best_id, []).append(vector)
-            metadata = dict(observation.get("metadata", {}))
+            cam_used.add(best_id)
+            metadata = dict(obs_meta)
             metadata["cluster_similarity"] = max(0.0, min(1.0, best_score))
             metadata["cluster_matching"] = "prototype+centroid" if kind == "face" else "centroid"
             source_clip_id = str(
@@ -636,6 +714,7 @@ class IdentityIndexer(_IdentityIndexerV2):
                     (self.project_id,),
                 ).fetchall()
             }
+            next_num = self._next_candidate_number("face", connection=connection)
             all_human_ids = {str(s["identity_id"]) for s in snapshots if s.get("identity_id")}
             for c_idx, cluster in enumerate(clusters):
                 idxs = cluster["track_indices"]
@@ -659,7 +738,8 @@ class IdentityIndexer(_IdentityIndexerV2):
                         if chosen_id in all_human_ids or chosen_id in used_human_ids:
                             chosen_id = f"face_{digest}_{c_idx}"
                         if chosen_id not in existing_ids:
-                            created_counter += 1
+                            label = f"人物候选 {next_num:02d}"
+                            next_num += 1
                             connection.execute(
                                 """
                                 INSERT OR IGNORE INTO identities(identity_id, project_id, kind, label, role_name, metadata_json, created_at, updated_at)
@@ -668,7 +748,7 @@ class IdentityIndexer(_IdentityIndexerV2):
                                 (
                                     chosen_id,
                                     self.project_id,
-                                    f"人物候选 {len(existing_ids) + created_counter:02d}",
+                                    label,
                                     json.dumps({"auto_cluster": True, "matching": "adaface-global"}),
                                     now,
                                     now,
@@ -756,6 +836,7 @@ class IdentityIndexer(_IdentityIndexerV2):
                 """,
                 (self.project_id, self.project_id),
             )
+            self._deduplicate_auto_labels("face", connection)
             connection.commit()
         return len(updates) + len(dropped_obs_ids)
 

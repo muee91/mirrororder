@@ -53,7 +53,7 @@ export function bindTimelineViewportInput(
 
   function onWheel(event: WheelEvent): void {
     const mode = event.deltaMode;
-    const zoom = event.ctrlKey || event.metaKey;
+    const zoom = event.ctrlKey || event.metaKey || event.altKey;
     if (!zoom && !event.shiftKey && Math.abs(event.deltaX) <= Math.abs(event.deltaY)) return;
     event.preventDefault();
     if (zoom) {

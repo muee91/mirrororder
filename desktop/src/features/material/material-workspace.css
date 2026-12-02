@@ -160,6 +160,21 @@
   color: var(--mo-warning, #d8bd83);
 }
 
+.material-take-summary > span.material-take-asr-action {
+  margin-left: auto;
+  align-items: center;
+  gap: 6px;
+  border-left: 0;
+  padding: 0;
+  background: transparent;
+}
+
+.material-take-summary > span.material-take-asr-action button {
+  min-height: 24px;
+  padding: 2px 9px;
+  font-size: 11px;
+}
+
 .material-take-cross-actions {
   display: flex;
   flex-wrap: wrap;

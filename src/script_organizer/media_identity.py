@@ -548,6 +548,59 @@ class DeviceMediaStore:
             self._save(payload)
         return path
 
+    def bind_verified_paths(
+        self,
+        workspace_id: str,
+        project_id: str,
+        verified_paths: dict[str, Path],
+        roots: Iterable[str | Path],
+    ) -> int:
+        """Atomically record already-verified ``media_id -> path`` bindings without rescanning roots.
+
+        Avoids re-walking and re-hashing thousands of multi-GB video files when the caller
+        has already computed ``media_id_for_path`` for a subset of files (e.g. aligned WAVs).
+        """
+        resolved_roots: list[Path] = []
+        for raw_root in roots:
+            try:
+                resolved_roots.append(Path(str(raw_root)).expanduser().resolve())
+            except OSError:
+                continue
+        clean_bindings: dict[str, str] = {}
+        for mid, raw_path in verified_paths.items():
+            key = str(mid or "").strip()
+            if not key.startswith("M_"):
+                continue
+            try:
+                canonical = Path(raw_path).resolve(strict=True)
+            except OSError:
+                continue
+            if resolved_roots and not any(canonical.is_relative_to(r) for r in resolved_roots):
+                continue
+            clean_bindings[key] = str(canonical)
+        if not clean_bindings:
+            return 0
+        with self._write_lock():
+            payload = self.load()
+            workspaces = payload.setdefault("workspaces", {})
+            workspace = workspaces.setdefault(workspace_id, {"projects": {}})
+            projects = workspace.setdefault("projects", {})
+            current = projects.get(project_id)
+            if not isinstance(current, dict):
+                current = self._empty_project()
+            merged_roots = list(
+                dict.fromkeys([*current.get("roots", []), *(str(r) for r in resolved_roots)])
+            )
+            existing_bindings = current.get("bindings", {}) if isinstance(current.get("bindings", {}), dict) else {}
+            projects[project_id] = {
+                **current,
+                "roots": merged_roots,
+                "bindings": {**existing_bindings, **clean_bindings},
+                "updated_at": _now(),
+            }
+            self._save(payload)
+        return len(clean_bindings)
+
     def scan(
         self,
         workspace_id: str,

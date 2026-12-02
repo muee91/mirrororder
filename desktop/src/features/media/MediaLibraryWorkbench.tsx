@@ -1024,7 +1024,7 @@ export function MediaLibraryWorkbench({ baseUrl, projectId, onOpenMediaBinding, 
                   ) : selectedItem.state === "missing" ? (
                     <div className="media-library-player-state" aria-live="polite"><strong>本机当前找不到这条素材</strong><span>设备绑定曾经确认过它，但文件已移动或素材盘暂时离线。重新连接素材后再加载。</span>{onOpenMediaBinding ? <button type="button" className="secondary" aria-label="打开素材恢复" onClick={onOpenMediaBinding}>打开素材恢复</button> : null}</div>
                   ) : isAudioMediaFile(selectedItem.display_name) && !selectedItem.indexed ? (
-                    <div className="media-library-player-state" aria-live="polite"><strong>同期录音素材（用于多机位声波同步）</strong><span>这条录音会参与同步准备，完成本机确认后即可查看播放状态。</span>{onOpenMediaBinding ? <button type="button" className="secondary" aria-label="打开素材恢复" onClick={onOpenMediaBinding}>打开素材恢复</button> : null}</div>
+                    <div className="media-library-player-state" aria-live="polite"><strong>同期录音素材（用于多机位声波同步）</strong><span>已随素材目录纳入多机位同步，可在「同步核对」音轨监听。</span></div>
                   ) : selectedItem.state === "unknown" ? (
                     <div className="media-library-player-state" aria-live="polite"><strong>这条素材尚未在本机确认</strong><span>它有项目索引，但当前设备没有可验证的绑定。先扫描并确认素材位置，再开始播放。</span>{onOpenMediaBinding ? <button type="button" className="secondary" aria-label="打开素材恢复" onClick={onOpenMediaBinding}>打开素材恢复</button> : null}</div>
                   ) : !selectedItem.indexed ? (
@@ -1035,17 +1035,19 @@ export function MediaLibraryWorkbench({ baseUrl, projectId, onOpenMediaBinding, 
                 </div>
               </section>
 
-              <section className="media-role-camera-editor">
-                <div className="media-role-section-heading"><h3>当前 {selectedCamera.label}</h3><span>{selectedHasOverride ? "人工覆盖" : "自动识别"}</span></div>
-                <div className="media-role-camera-quick">
-                  {["A", "B", "C"].map((camera) => {
-                    const presentation = effectiveCamera(camera, "");
-                    return <button type="button" key={camera} data-camera-tone={presentation.tone} aria-label={`设置机位 ${presentation.label}`} className={draft.camera_override?.trim().toUpperCase() === camera ? "is-active" : ""} onClick={() => patch({ camera_override: camera })}>{presentation.label}</button>;
-                  })}
-                  <button type="button" aria-label="跟随自动识别机位" className={!draft.camera_override?.trim() ? "is-active is-auto" : "is-auto"} onClick={() => patch({ camera_override: "" })}>跟随识别</button>
-                </div>
-                <label className="production-field"><span>自定义机位</span><input value={draft.camera_override || ""} onChange={(event) => patch({ camera_override: event.target.value })} placeholder={`自动识别：${effectiveCamera("", selectedItem.inferred_camera).label}`} /></label>
-              </section>
+              {!isAudioMediaFile(selectedItem.display_name) ? (
+                <section className="media-role-camera-editor">
+                  <div className="media-role-section-heading"><h3>当前 {selectedCamera.label}</h3><span>{selectedHasOverride ? "人工覆盖" : "自动识别"}</span></div>
+                  <div className="media-role-camera-quick">
+                    {["A", "B", "C"].map((camera) => {
+                      const presentation = effectiveCamera(camera, "");
+                      return <button type="button" key={camera} data-camera-tone={presentation.tone} aria-label={`设置机位 ${presentation.label}`} className={draft.camera_override?.trim().toUpperCase() === camera ? "is-active" : ""} onClick={() => patch({ camera_override: camera })}>{presentation.label}</button>;
+                    })}
+                    <button type="button" aria-label="跟随自动识别机位" className={!draft.camera_override?.trim() ? "is-active is-auto" : "is-auto"} onClick={() => patch({ camera_override: "" })}>跟随识别</button>
+                  </div>
+                  <label className="production-field"><span>自定义机位</span><input value={draft.camera_override || ""} onChange={(event) => patch({ camera_override: event.target.value })} placeholder={`自动识别：${effectiveCamera("", selectedItem.inferred_camera).label}`} /></label>
+                </section>
+              ) : null}
 
               <details className="media-role-advanced-fields">
                 <summary>更多属性（用途 · 同步策略 · 备注）</summary>
@@ -1059,7 +1061,7 @@ export function MediaLibraryWorkbench({ baseUrl, projectId, onOpenMediaBinding, 
                 </section>
               </details>
 
-              <div className="media-role-savebar"><span>{actor.trim() ? `由 ${actor.trim()} 保存人工制作事实` : "填写操作者后才能保存人工修改"}</span><button type="button" aria-label="保存素材角色修改" disabled={busy} onClick={() => void save()}>保存修改</button></div>
+              <div className="media-role-savebar"><span>{actor.trim() ? `操作者：${actor.trim()}` : "请先设置操作者"}</span><button type="button" aria-label="保存素材角色修改" disabled={busy} onClick={() => void save()}>保存修改</button></div>
             </>
           ) : <p className="empty-copy">选择一条素材即可监看并整理机位。</p>}
         </aside>

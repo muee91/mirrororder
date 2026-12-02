@@ -33,6 +33,7 @@ interface Props {
   repairReturnLabel?: string;
   initialGroupId?: string | null;
   initialClipId?: string | null;
+  initialTakeQuery?: { text: string; key: number } | null;
   playbackFocus?: ProductionSelectionContext;
   onSelectionChange?: (groupId: string | null, clipId: string | null) => void;
   onInspectSelection?: (selection: AssistantSelection) => void;
@@ -66,6 +67,7 @@ export function MaterialWorkspace({
   repairReturnLabel,
   initialGroupId = null,
   initialClipId = null,
+  initialTakeQuery = null,
   playbackFocus,
   onSelectionChange,
   onInspectSelection,
@@ -132,6 +134,7 @@ export function MaterialWorkspace({
             project={project}
             initialGroupId={initialGroupId}
             initialClipId={initialClipId}
+            initialQuery={initialTakeQuery}
             playbackFocus={playbackFocus}
             onSelectionChange={onSelectionChange}
             onOpenScript={onOpenScript}

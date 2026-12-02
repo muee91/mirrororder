@@ -28,7 +28,7 @@ from ..multicam_sync_engine import (
 )
 from ..resource_scheduler import ResourceCancelled
 from ..sync_timeline_runtime import _load_manual_offsets, build_sync_timeline
-from .sync_audio_delivery import embed_aligned_recordings_in_deliveries
+from .sync_audio_delivery import embed_aligned_recordings_in_deliveries, write_recording_audit_csv
 
 REBUILD_CONTRACT = "sync_standard_delivery_receipt.v1"
 TASK_TYPE = "sync_delivery_rebuild"
@@ -251,6 +251,7 @@ def rebuild_standard_sync_deliveries(
                 else:
                     validation_results[target] = _validate_premiere_xml(out_file)
 
+    inventory = report.get("recording_inventory") if isinstance(report.get("recording_inventory"), dict) else {}
     embedded = {"fcpxml": False, "capcut_fcpxml": False, "premiere_xml": False, "placement_count": 0}
     if effective_alignment and generated_paths:
         check_cancelled()
@@ -259,7 +260,6 @@ def rebuild_standard_sync_deliveries(
         store = DeviceMediaStore()
         workspace_id = str(getattr(project, "workspace_id", "") or "")
         project_id = str(getattr(project, "project_id", "") or "")
-        inventory = report.get("recording_inventory") if isinstance(report.get("recording_inventory"), dict) else {}
         for row in effective_alignment.get("placements") or []:
             mid = str(row.get("media_id") or "")
             if not mid:
@@ -288,6 +288,13 @@ def rebuild_standard_sync_deliveries(
                 validation_results[target] = "passed"
         if generated_paths.get("premiere"):
             validation_results["premiere"] = _validate_premiere_xml(generated_paths["premiere"])
+
+    recording_audit = write_recording_audit_csv(
+        new_delivery_dir,
+        alignment=effective_alignment or None,
+        inventory=inventory,
+        fps=fps,
+    )
 
     generated_at = datetime.now(timezone.utc).isoformat()
     receipt_targets: dict[str, dict[str, Any]] = {}
@@ -318,6 +325,9 @@ def rebuild_standard_sync_deliveries(
         "audio_placement_count": int(embedded.get("placement_count") or 0),
         "targets": receipt_targets,
     }
+    if recording_audit is not None:
+        receipt["recording_audit_csv"] = recording_audit["filename"]
+        receipt["recording_audit_summary"] = recording_audit
     _atomic_json(new_delivery_dir / "delivery_receipt.json", receipt)
 
     latest_report = json.loads(report_path.read_text(encoding="utf-8"))

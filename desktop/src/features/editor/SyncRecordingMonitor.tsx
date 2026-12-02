@@ -1,10 +1,6 @@
-import { isTauri } from "@tauri-apps/api/core";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { DesktopClient } from "../../api/desktop";
 import { errorMessage, HostConnection } from "../../api/host";
 import { ProductionClient, type WaveformPayload } from "../../api/production";
-import { ProjectTaskClient } from "../../api/tasks";
 import {
   SyncTimelineClient,
   type MulticamSyncTimeline,
@@ -26,6 +22,8 @@ interface Props {
   onFollowChange?: (following: boolean) => void;
   onSplitPanChange?: (split: boolean) => void;
   onTimelineUpdated?: () => void;
+  onAlignRecordings?: () => void;
+  aligningRecordings?: boolean;
   selectedMediaId?: string;
   clipWaveform?: WaveformPayload | null;
   onSeekFrame?: (frame: number) => void;
@@ -44,6 +42,8 @@ export function SyncRecordingMonitor({
   onFollowChange,
   onSplitPanChange,
   onTimelineUpdated,
+  onAlignRecordings,
+  aligningRecordings = false,
   selectedMediaId,
   clipWaveform,
   onSeekFrame,
@@ -71,11 +71,6 @@ export function SyncRecordingMonitor({
   const [recWaveform, setRecWaveform] = useState<WaveformPayload | null>(null);
   const [recWaveState, setRecWaveState] = useState<"idle" | "loading" | "missing" | "building" | "ready">("idle");
   const [recWaveNote, setRecWaveNote] = useState("");
-  const [alignBusy, setAlignBusy] = useState(false);
-  const [alignTaskId, setAlignTaskId] = useState("");
-  const [alignStatusText, setAlignStatusText] = useState("");
-  const [alignError, setAlignError] = useState("");
-  const unscannedRootNames = timeline.unscanned_root_names ?? [];
   const followRef = useRef(false);
   const starting = useRef(false);
   const player = useRef<HTMLAudioElement | null>(null);
@@ -384,141 +379,48 @@ export function SyncRecordingMonitor({
     return unplaced.filter(c => c.triage === triageFilter);
   }, [candidates, recordings.placements, triageFilter]);
 
-  useEffect(() => {
-    if (!baseUrl) return;
-    let disposed = false;
-    void new ProjectTaskClient(baseUrl).list(timeline.project_id).then((rows) => {
-      if (disposed) return;
-      const active = rows.find((item) => item.type === "align_recordings" && (item.status === "queued" || item.status === "running"));
-      if (active?.task_id) {
-        setAlignTaskId(active.task_id);
-        setAlignStatusText(active.message || "正在扫描并自动对齐独立 WAV…");
-      }
-    }).catch(() => undefined);
-    return () => { disposed = true; };
-  }, [baseUrl, timeline.project_id]);
-
-  useEffect(() => {
-    if (!baseUrl || !alignTaskId) return;
-    let disposed = false;
-    let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
-    const taskClient = new ProjectTaskClient(baseUrl);
-    const poll = async () => {
-      try {
-        const rows = await taskClient.list(timeline.project_id);
-        if (disposed) return;
-        const current = rows.find((item) => item.task_id === alignTaskId);
-        if (!current) {
-          setAlignTaskId("");
-          return;
-        }
-        if (current.status === "queued" || current.status === "running") {
-          setAlignStatusText(current.message || "正在扫描并自动对齐独立 WAV…");
-          timer = globalThis.setTimeout(() => { void poll(); }, 1500);
-          return;
-        }
-        setAlignTaskId("");
-        if (current.status === "completed") {
-          setAlignError("");
-          setAlignStatusText(current.message || "独立录音对齐完成。");
-          onTimelineUpdated?.();
-        } else {
-          setAlignStatusText("");
-          setAlignError(current.error || current.message || "独立录音对齐未完成");
-        }
-      } catch {
-        if (!disposed) timer = globalThis.setTimeout(() => { void poll(); }, 2500);
-      }
-    };
-    timer = globalThis.setTimeout(() => { void poll(); }, 1000);
-    return () => {
-      disposed = true;
-      if (timer !== undefined) globalThis.clearTimeout(timer);
-    };
-  }, [alignTaskId, baseUrl, onTimelineUpdated, timeline.project_id]);
-
-  async function startRecordingAlign(): Promise<void> {
-    if (!baseUrl || alignBusy || Boolean(alignTaskId)) return;
-    setAlignBusy(true);
-    setAlignError("");
-    try {
-      const task = await new DesktopClient(baseUrl).alignRecordings(timeline.project_id);
-      setAlignTaskId(String(task.task_id || ""));
-      setAlignStatusText("正在扫描已登记目录并自动对齐独立 WAV（不重跑视频同步）…");
-    } catch (reason) {
-      setAlignError(errorMessage(reason));
-    } finally {
-      setAlignBusy(false);
-    }
-  }
-
-  async function addRecordingFolderAndAlign(): Promise<void> {
-    if (!baseUrl || !isTauri() || alignBusy || Boolean(alignTaskId)) return;
-    setAlignBusy(true);
-    setAlignError("");
-    try {
-      const selected = await openDialog({
-        directory: true,
-        multiple: true,
-        title: "选择同期录音文件夹（WAV 所在目录）",
-      });
-      const picked = Array.isArray(selected) ? selected : typeof selected === "string" ? [selected] : [];
-      if (!picked.length) return;
-      await new DesktopClient(baseUrl).saveSourceRoots(timeline.project_id, picked, false);
-      const task = await new DesktopClient(baseUrl).alignRecordings(timeline.project_id);
-      setAlignTaskId(String(task.task_id || ""));
-      setAlignStatusText("已添加录音目录，正在扫描并自动对齐独立 WAV…");
-    } catch (reason) {
-      setAlignError(errorMessage(reason));
-    } finally {
-      setAlignBusy(false);
-    }
-  }
+  const nearbyPlacements = useMemo(() => {
+    const all = recordings.placements;
+    if (all.length <= 60) return all;
+    const windowFrames = rate ? Math.round((60 * rate.numerator) / Math.max(1, rate.denominator)) : 1500;
+    const activeKey = placement ? recordingKey(placement) : "";
+    const picked = all.filter((row) => {
+      if (recordingKey(row) === activeKey) return true;
+      return row.at + row.frames >= cursor - windowFrames && row.at <= cursor + windowFrames;
+    });
+    if (picked.length > 0) return picked.slice(0, 60);
+    return all.slice(0, 60);
+  }, [recordings.placements, cursor, rate, placement]);
 
   const hasRecordedTime = Boolean(rate);
+  const trackCount = useMemo(
+    () => new Set(recordings.placements.map((row) => row.track).filter(Boolean)).size,
+    [recordings.placements],
+  );
   return <div className="sync-recording-monitor multicam-sync-details">
-    <p>{recordings.candidate_count} 条已发现 · {recordings.unplaced_count} 条未上轨
-      {recordings.invalid_count > 0 && " · " + recordings.invalid_count + " 条空文件或无法读取"}</p>
-
-    {(recordings.placements.length === 0 && candidates.length === 0) || unscannedRootNames.length > 0 || Boolean(alignTaskId) || Boolean(alignStatusText) || Boolean(alignError) ? (
-      <section className="sync-recording-source-card" aria-label="同期录音来源与对齐">
-        {alignTaskId ? (
-          <p role="status">{alignStatusText || "正在扫描并自动对齐独立 WAV…"}</p>
-        ) : unscannedRootNames.length > 0 ? (
-          <p role="status">已登记新目录「{unscannedRootNames.join("、")}」，尚未扫描其中的独立 WAV 录音。</p>
-        ) : alignStatusText ? (
-          <p role="status">{alignStatusText}</p>
-        ) : recordings.placements.length === 0 && candidates.length === 0 ? (
-          <p role="status">当前同步目录未发现独立 WAV 录音；如果录音存放在独立文件夹，可直接添加目录并自动对轨（不重跑视频同步）。</p>
-        ) : null}
-        {alignError ? <p role="alert" className="sync-offset-status">{alignError}</p> : null}
-        <div className="sync-recording-force-actions">
-          {unscannedRootNames.length > 0 ? (
-            <button type="button" disabled={alignBusy || Boolean(alignTaskId)} onClick={() => void startRecordingAlign()}>
-              {alignTaskId ? "对齐中…" : `扫描并对齐「${unscannedRootNames.join("、")}」`}
-            </button>
-          ) : null}
-          {isTauri() ? (
-            <button
-              type="button"
-              className={unscannedRootNames.length > 0 ? "secondary" : undefined}
-              disabled={alignBusy || Boolean(alignTaskId)}
-              onClick={() => void addRecordingFolderAndAlign()}
-            >
-              {alignBusy ? "选择中…" : "添加录音目录…"}
-            </button>
-          ) : null}
-          {unscannedRootNames.length === 0 && (recordings.placements.length > 0 || candidates.length > 0) ? (
-            <button type="button" className="secondary" disabled={alignBusy || Boolean(alignTaskId)} onClick={() => void startRecordingAlign()}>
-              {alignTaskId ? "对齐中…" : "重新扫描并对齐"}
-            </button>
-          ) : null}
-        </div>
-      </section>
-    ) : null}
+    <div className="sync-recording-toolbar">
+      <div className="sync-recording-toolbar-meta">
+        <strong>{recordings.placements.length.toLocaleString()} 段已上轨{trackCount > 0 ? ` · ${trackCount} 轨` : ""}</strong>
+        <span>
+          {recordings.unplaced_count > 0 ? `${recordings.unplaced_count} 条未上轨` : "全部有效录音已覆盖"}
+          {recordings.invalid_count > 0 ? ` · ${recordings.invalid_count} 条空/无效文件` : ""}
+        </span>
+      </div>
+      {onAlignRecordings && (
+        <button
+          type="button"
+          className="secondary sync-realign-btn"
+          disabled={aligningRecordings}
+          title="保留当前视频同步，仅用刚杆引擎重新自动对齐独立 WAV 原录音"
+          onClick={onAlignRecordings}
+        >
+          {aligningRecordings ? "对轨中…" : "重新自动对轨"}
+        </button>
+      )}
+    </div>
 
     {triageSummary && (
-      <div className="sync-recording-triage-tabs" role="tablist" aria-label="录音分诊筛选">
+      <div className="sync-recording-triage-tabs" role="tablist" aria-label="音轨分诊筛选">
         <button type="button" role="tab" aria-selected={triageFilter === "all"} onClick={() => setTriageFilter("all")}>全部</button>
         <button type="button" role="tab" aria-selected={triageFilter === "needs_review"} onClick={() => setTriageFilter("needs_review")}>需核对 {triageSummary.needs_review}</button>
         <button type="button" role="tab" aria-selected={triageFilter === "unmatched"} onClick={() => setTriageFilter("unmatched")}>未匹配 {triageSummary.unmatched}</button>
@@ -527,20 +429,20 @@ export function SyncRecordingMonitor({
     )}
 
     {recordings.placements.length > 0 && <label>
-      监听录音
-      <select aria-label="监听录音" value={placement ? recordingKey(placement) : ""} onChange={(event) => {
+      {recordings.placements.length > 60 ? "当前位置附近音轨" : "监听音轨"}
+      <select aria-label="监听音轨" value={placement ? recordingKey(placement) : ""} onChange={(event) => {
         setError("");
         setCandidateKey("");
         setPreferredKey(event.target.value);
       }}>
-        <option value="">选择已上轨录音</option>
-        {recordings.placements.map((row) =>
+        <option value="">选择音轨片段</option>
+        {nearbyPlacements.map((row) =>
           <option key={recordingKey(row)} value={recordingKey(row)}>
-            {row.name} · 母版第 {row.at} 帧{row.triage === "needs_review" ? "（建议复核）" : ""}
+            {row.name} · 第 {row.at} 帧{row.triage === "needs_review" ? "（建议复核）" : ""}
           </option>)}
       </select>
     </label>}
-    {recordings.placements.length === 0 && <p role="status">当前母版尚无可试听的同期声上轨片段。</p>}
+    {recordings.placements.length === 0 && <p role="status">当前时间线上尚未包含外录音轨片段。</p>}
 
     {filteredCandidates.length > 0 && <section className="sync-recording-candidates" aria-label="待确认录音">
       <label>

@@ -109,6 +109,7 @@ def _local_runtime_payload(service: Any) -> dict[str, Any]:
     root = _workspace_root(service)
     return {
         "contract": "local_runtime.v1",
+        "auto_transcribe_after_sync": bool(settings.get("auto_transcribe_after_sync", False)),
         "local_vision_enabled": bool(settings.get("local_vision_enabled", False)),
         "local_vision_model": model,
         "face_identity_enabled": bool(settings.get("face_identity_enabled", False)),
@@ -139,6 +140,8 @@ def _apply_runtime_action(service: Any, payload: dict[str, Any]) -> dict[str, An
     submitted: dict[str, Any] | None = None
     if action == "set":
         update: dict[str, Any] = {}
+        if "auto_transcribe_after_sync" in payload:
+            update["auto_transcribe_after_sync"] = bool(payload.get("auto_transcribe_after_sync"))
         if "local_vision_enabled" in payload:
             update["local_vision_enabled"] = bool(payload.get("local_vision_enabled"))
         if "local_vision_model" in payload:

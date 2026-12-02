@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import type { ProjectSummary, ReviewTakeGroup } from "../../api/host";
+import { errorMessage, type ProjectSummary, type ReviewTakeGroup } from "../../api/host";
+import { ProjectTaskClient, canCancelTask, type ProjectTaskRecord } from "../../api/tasks";
 import {
   ProductionClient,
   type SlateBoard,
@@ -31,6 +32,7 @@ interface Props {
   project: ProjectSummary;
   initialGroupId?: string | null;
   initialClipId?: string | null;
+  initialQuery?: { text: string; key: number } | null;
   playbackFocus?: ProductionSelectionContext;
   onSelectionChange?: (groupId: string | null, clipId: string | null) => void;
   onOpenScript?: (groupId: string, clipId?: string | null) => void;
@@ -127,6 +129,12 @@ function slateFactLabel(fact: SlateFact | undefined): string {
   return parts.length ? parts.join(" · ") : "场记未编号";
 }
 
+const DIALOGUE_NOISE = /[\s，。！？、；：,.!?;:'"“”‘’（）()[\]【】《》—…·-]+/g;
+
+export function compactDialogueText(value: string): string {
+  return value.toLocaleLowerCase("zh-CN").replace(DIALOGUE_NOISE, "");
+}
+
 function takeSearchText(take: ReviewTakeGroup, fact: SlateFact | undefined): string {
   return [
     takeDisplayLabel(take),
@@ -141,11 +149,52 @@ function takeSearchText(take: ReviewTakeGroup, fact: SlateFact | undefined): str
   ].join(" ").toLocaleLowerCase("zh-CN");
 }
 
+export function matchesTakeQuery(take: ReviewTakeGroup, fact: SlateFact | undefined, query: string): boolean {
+  const trimmed = query.trim();
+  if (!trimmed) return true;
+  const rawHaystack = takeSearchText(take, fact);
+  const terms = trimmed.split(/\s+/).filter(Boolean);
+  if (terms.every((term) => rawHaystack.includes(term.toLocaleLowerCase("zh-CN")))) return true;
+  const compactHaystack = compactDialogueText(rawHaystack);
+  const compactTerms = terms.map(compactDialogueText).filter(Boolean);
+  return compactTerms.length > 0 && compactTerms.every((term) => compactHaystack.includes(term));
+}
+
+export function matchedDialogueExcerpt(transcript: string, query: string, limit = 44): string {
+  const clean = transcript.replace(/\s+/g, " ").trim();
+  const terms = query.trim().split(/\s+/).map(compactDialogueText).filter(Boolean);
+  if (!clean || !terms.length) return "";
+  const compactClean = compactDialogueText(clean);
+  if (!terms.every((term) => compactClean.includes(term))) return "";
+  const rawTerm = query.trim().split(/\s+/)[0]?.toLocaleLowerCase("zh-CN") ?? "";
+  let hitPos = rawTerm ? clean.toLocaleLowerCase("zh-CN").indexOf(rawTerm) : -1;
+  if (hitPos < 0) {
+    // Map compact match offset back to original character offset.
+    const compactIdx = compactClean.indexOf(terms[0]);
+    if (compactIdx >= 0) {
+      let seen = 0;
+      for (let i = 0; i < clean.length; i += 1) {
+        if (compactDialogueText(clean[i])) {
+          if (seen === compactIdx) { hitPos = i; break; }
+          seen += 1;
+        }
+      }
+    }
+  }
+  if (hitPos < 0) hitPos = 0;
+  const start = Math.max(0, hitPos - 10);
+  const end = Math.min(clean.length, start + limit);
+  const prefix = start > 0 ? "…" : "";
+  const suffix = end < clean.length ? "…" : "";
+  return `${prefix}${clean.slice(start, end)}${suffix}`;
+}
+
 export function MaterialTakeView({
   baseUrl,
   project,
   initialGroupId = null,
   initialClipId = null,
+  initialQuery = null,
   playbackFocus,
   onSelectionChange,
   onOpenScript,
@@ -153,16 +202,20 @@ export function MaterialTakeView({
   onOpenTimeline,
   onOpenRepair,
 }: Props) {
-  const { connection, loadState, message, model } = useReviewModelSnapshot(baseUrl, project.project_id);
+  const { connection, loadState, message, model, refresh } = useReviewModelSnapshot(baseUrl, project.project_id);
   const production = useMemo(() => new ProductionClient(baseUrl), [baseUrl]);
+  const taskClient = useMemo(() => new ProjectTaskClient(baseUrl), [baseUrl]);
   const [slateBoard, setSlateBoard] = useState<SlateBoard | null>(null);
   const [slateAvailable, setSlateAvailable] = useState(true);
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useState(() => initialQuery?.text ?? "");
   const [filter, setFilter] = useState<MaterialTakeFilter>("all");
   const [episodeFilter, setEpisodeFilter] = useState<number | null>(null);
   const [selectedGroupId, setSelectedGroupId] = useState<string | null>(initialGroupId);
   const [selectedClipId, setSelectedClipId] = useState<string | null>(initialClipId);
   const [drawerOpen, setDrawerOpen] = useState(Boolean(initialGroupId));
+  const [transcribeTask, setTranscribeTask] = useState<ProjectTaskRecord | null>(null);
+  const [transcribeBusy, setTranscribeBusy] = useState(false);
+  const [transcribeError, setTranscribeError] = useState("");
   const lastEmittedSelectionRef = useState<{ key: string | null }>({ key: null })[0];
   const [playbackFailedClips, setPlaybackFailedClips] = useState<ReadonlySet<string>>(() => new Set());
   // 服务端声明“可用”只代表绑定证据存在；真实加载失败（404/解码失败）发生在本机，
@@ -211,8 +264,78 @@ export function MaterialTakeView({
     return next;
   }, [model]);
 
+  useEffect(() => {
+    if (initialQuery) setQuery(initialQuery.text);
+  }, [initialQuery?.key]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let timer: ReturnType<typeof globalThis.setTimeout> | null = null;
+    let prevRunning = false;
+    const poll = () => {
+      void taskClient.list(project.project_id).then((tasks) => {
+        if (cancelled) return;
+        const latest = tasks.find((task) => task.type === "transcribe") ?? null;
+        setTranscribeTask(latest);
+        const running = Boolean(latest && canCancelTask(latest));
+        if (prevRunning && !running) {
+          void refresh().catch(() => undefined);
+        }
+        prevRunning = running;
+        if (running) {
+          timer = globalThis.setTimeout(poll, 3000);
+        }
+      }).catch(() => undefined);
+    };
+    poll();
+    return () => {
+      cancelled = true;
+      if (timer !== null) globalThis.clearTimeout(timer);
+    };
+  }, [project.project_id, refresh, taskClient]);
+
+  const transcribeActive = Boolean(transcribeTask && canCancelTask(transcribeTask));
+  const transcribedTakeCount = useMemo(
+    () => (model?.take_groups ?? []).filter((take) => Boolean(take.transcript?.text?.trim()) || take.transcript?.source === "asr_cache").length,
+    [model],
+  );
+
+  async function startTakeTranscription(): Promise<void> {
+    if (transcribeBusy || transcribeActive) return;
+    setTranscribeBusy(true);
+    setTranscribeError("");
+    try {
+      const created = await taskClient.submit(project.project_id, {
+        type: "transcribe",
+        targets: { scope: "project_takes" },
+        idempotencyKey: `desktop:transcribe-takes:${Date.now()}`,
+        actor: "desktop",
+      });
+      setTranscribeTask(created);
+    } catch (error) {
+      setTranscribeError(errorMessage(error));
+    } finally {
+      setTranscribeBusy(false);
+    }
+  }
+
+  async function stopTakeTranscription(): Promise<void> {
+    if (!transcribeTask || !canCancelTask(transcribeTask) || transcribeBusy) return;
+    setTranscribeBusy(true);
+    setTranscribeError("");
+    try {
+      const updated = await taskClient.cancel(project.project_id, transcribeTask.task_id);
+      setTranscribeTask(updated);
+      void refresh().catch(() => undefined);
+    } catch (error) {
+      setTranscribeError(errorMessage(error));
+    } finally {
+      setTranscribeBusy(false);
+    }
+  }
+
   const filteredTakes = useMemo(() => {
-    const needle = query.trim().toLocaleLowerCase("zh-CN");
+    const trimmed = query.trim();
     return (model?.take_groups ?? []).filter((take) => {
       const fact = slateFacts.get(take.group_id);
       if (filter === "unmapped" && isMapped(take)) return false;
@@ -225,7 +348,7 @@ export function MaterialTakeView({
         if (fact?.episode) episodes.add(fact.episode);
         if (!episodes.has(episodeFilter)) return false;
       }
-      if (needle && !takeSearchText(take, fact).includes(needle)) return false;
+      if (trimmed && !matchesTakeQuery(take, fact, trimmed)) return false;
       return true;
     });
   }, [episodeFilter, filter, model, query, slateFacts]);
@@ -306,11 +429,28 @@ export function MaterialTakeView({
 
       <div className="material-take-summary" aria-label="素材 Take 摘要">
         <span><strong>{model.take_groups.length}</strong> Take</span>
+        <span><strong>{transcribedTakeCount}</strong> 有对白</span>
         <span><strong>{slateFacts.size}</strong> 有场记</span>
         <span className={counts.unmapped ? "needs-attention" : ""}><strong>{counts.unmapped}</strong> 待归集</span>
         <span className={counts.offline ? "needs-attention" : ""} title="服务端判定不可用的机位素材"><strong>{counts.offline}</strong> 素材离线</span>
         {runtimeFailedCount ? <span className="needs-attention" title="服务端声明可用、但本机加载失败的素材；多为素材盘未挂载或绑定变化，重新挂载后在详情里重试"><strong>{runtimeFailedCount}</strong> 本机播放失败</span> : null}
         {!slateAvailable ? <span className="needs-attention">场记关联暂不可用</span> : null}
+        {transcribeActive ? (
+          <span className="material-take-asr-action" role="status">
+            {typeof transcribeTask?.progress?.done === "number" && typeof transcribeTask?.progress?.total === "number" && transcribeTask.progress.total > 0
+              ? `对白转写中 ${transcribeTask.progress.done}/${transcribeTask.progress.total}`
+              : transcribeTask?.message || "对白转写中…"}
+            <button type="button" className="secondary" onClick={() => void refresh().catch(() => undefined)}>刷新</button>
+            <button type="button" className="secondary" disabled={transcribeBusy} onClick={() => void stopTakeTranscription()}>停止</button>
+          </span>
+        ) : transcribedTakeCount < model.take_groups.length ? (
+          <span className="material-take-asr-action">
+            <button type="button" className="secondary" disabled={transcribeBusy} onClick={() => void startTakeTranscription()}>
+              {transcribeBusy ? "提交中…" : transcribedTakeCount > 0 ? "继续转写剩余对白" : "后台转写对白以搜台词"}
+            </button>
+            {transcribeError ? <span className="needs-attention">{transcribeError}</span> : null}
+          </span>
+        ) : null}
       </div>
 
       <div className="workspace-filter-strip" aria-label="按集数查看 Take">
@@ -330,9 +470,17 @@ export function MaterialTakeView({
             selectedGroupId={selectedGroupId}
             onSelect={selectTake}
             allowDrag={false}
-            detailForTake={(take) => `${slateFactLabel(slateFacts.get(take.group_id))} · ${mappingLabel(take)} · ${mediaAvailabilityLabel(take)}`}
+            detailForTake={(take) => {
+              const excerpt = query.trim() ? matchedDialogueExcerpt(take.transcript.text, query) : "";
+              const base = `${slateFactLabel(slateFacts.get(take.group_id))} · ${mappingLabel(take)} · ${mediaAvailabilityLabel(take)}`;
+              return excerpt ? `对白「${excerpt}」 · ${base}` : base;
+            }}
           />
-        ) : <div className="phase-placeholder compact-placeholder">当前筛选没有 Take。</div>}
+        ) : <div className="phase-placeholder compact-placeholder">
+          {query.trim() && transcribedTakeCount === 0
+            ? "当前筛选没有 Take（项目尚未完成对白转写，可点击上方「后台转写对白以搜台词」后按台词检索）。"
+            : "当前筛选没有 Take。"}
+        </div>}
       </main>
 
       {drawerOpen ? (

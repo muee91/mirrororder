@@ -1,19 +1,20 @@
 import { isTauri } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
+import { DesktopClient, type LocalRuntimePayload } from "../../api/desktop";
+import { errorMessage } from "../../api/host";
 import { ProductionClient, type AssistantSelection, type WaveformPayload } from "../../api/production";
 import {
   SyncTimelineClient,
-  syncRecordingStatusLabel,
   syncDeliveryFileLabel,
   type MulticamSyncClip,
   type MulticamSyncTimeline,
   type SyncDeliveryArtifacts,
 } from "../../api/syncTimeline";
+import { ProjectTaskClient, canCancelTask, type ProjectTaskRecord } from "../../api/tasks";
 import { SyncRecordingMonitor } from "./SyncRecordingMonitor";
 import { PlatformClient } from "../../api/platform";
 import { SyncAnglePreview, type SyncPreviewClock } from "./SyncAnglePreview";
 import { SyncTimelineViewport } from "./SyncTimelineViewport";
-import { closeDetailsMenu, handleDetailsMenuBlur, handleDetailsMenuToggle } from "../../components/detailsMenuDismiss";
 import {
   activeClip, cameraColor, clamp, compactSyncTimeline, confirmedSyncRate, firstClipFrame, indexClips,
   indexReviewGaps, timecode, toFrame, toMasterFrame, toReviewFrame, toSeconds,
@@ -21,15 +22,20 @@ import {
 const MILLISECOND_GRID = { numerator: 1000, denominator: 1 };
 type SplitView = { kind: "all" };
 type MonitorView = SplitView | { kind: "single"; trackId: string; previous: SplitView };
+type InspectorTab = "clip" | "audio" | "manage";
 
 interface Props {
   syncTimeline: MulticamSyncTimeline;
   baseUrl?: string;
   onMulticamSync?: () => void;
+  onAlignRecordings?: () => void;
+  aligningRecordings?: boolean;
   showDelivery?: boolean;
   initialInspector?: "audio";
   onOpenDelivery?: () => void;
   onOpenSyncTask?: () => void;
+  onOpenTakes?: () => void;
+  onTaskSubmitted?: () => void;
   onRepair?: () => void;
   onInspectSelection?: (selection: AssistantSelection) => void;
   onTimelineUpdated?: () => void;
@@ -98,7 +104,22 @@ function sourcePosition(clip: MulticamSyncClip | undefined, position: number): n
   return clip ? clamp(position - clip.timeline_start, 0, Math.max(0, clip.duration - 0.000001)) : 0;
 }
 
-export function SyncInspectionWorkbench({ syncTimeline, baseUrl, onMulticamSync, showDelivery = true, initialInspector, onOpenDelivery, onOpenSyncTask, onInspectSelection, onTimelineUpdated }: Props) {
+export function SyncInspectionWorkbench({
+  syncTimeline,
+  baseUrl,
+  onMulticamSync,
+  onAlignRecordings,
+  aligningRecordings = false,
+  showDelivery = true,
+  initialInspector,
+  onOpenDelivery,
+  onOpenSyncTask,
+  onOpenTakes,
+  onTaskSubmitted,
+  onRepair,
+  onInspectSelection,
+  onTimelineUpdated,
+}: Props) {
   const duration = Math.max(syncTimeline.duration_seconds, 0.1);
   const firstPosition = syncTimeline.tracks[0]?.clips[0]?.timeline_start ?? 0;
   const confirmedRate = useMemo(() => confirmedSyncRate(syncTimeline), [syncTimeline.timebase]);
@@ -137,7 +158,9 @@ export function SyncInspectionWorkbench({ syncTimeline, baseUrl, onMulticamSync,
   const [presented, setPresented] = useState<{ source: string; seconds: number } | null>(null);
   const [frameCallbackSupported, setFrameCallbackSupported] = useState(true);
   const seeking = useRef(false);
-  const resumeOnAngleChange = useRef(false);
+  const playingRef = useRef(false);
+  playingRef.current = playing;
+  const clockAnchorRef = useRef<{ frame: number; timeMs: number } | null>(null);
   const [previewHeight, setPreviewHeight] = useState<number | null>(() => readMonitorSize(syncTimeline.project_id, "preview-height"));
   const [preferredInspectorWidth, setInspectorWidth] = useState(() => readMonitorSize(syncTimeline.project_id, "inspector-width") ?? 296);
   const [deskSize, setDeskSize] = useState({ height: 0, width: 0, chrome: 110, row: 36 });
@@ -206,9 +229,114 @@ export function SyncInspectionWorkbench({ syncTimeline, baseUrl, onMulticamSync,
   const reviewPresentedFrame = presentedFrame !== undefined && compactView ? toReviewFrame(presentedFrame, reviewGaps) : presentedFrame;
   // A timeline selection can listen to a camera outside the current monitor view.
   const mountedTracks = selectedTrack && !selectedVisible ? [...displayTracks, selectedTrack] : displayTracks;
-  const recordingsAvailable = Boolean(baseUrl && syncTimeline.recordings);
-  const [inspector, setInspector] = useState<"clip" | "audio" | null>(initialInspector ?? null);
-  const inspectorOpen = Boolean(inspector && (inspector === "clip" || recordingsAvailable));
+  const recordingsAvailable = Boolean(
+    baseUrl
+    && syncTimeline.recordings
+    && ((syncTimeline.recordings.placements?.length ?? 0) > 0 || (syncTimeline.recordings.unplaced_count ?? 0) > 0),
+  );
+  const [inspector, setInspector] = useState<InspectorTab | null>(initialInspector ?? null);
+  const inspectorOpen = Boolean(
+    inspector && (inspector === "clip" || inspector === "manage" || recordingsAvailable || Boolean(baseUrl && onAlignRecordings)),
+  );
+  const desktopClient = useMemo(() => (baseUrl ? new DesktopClient(baseUrl) : null), [baseUrl]);
+  const taskClient = useMemo(() => (baseUrl ? new ProjectTaskClient(baseUrl) : null), [baseUrl]);
+  const [runtimeSettings, setRuntimeSettings] = useState<LocalRuntimePayload | null>(null);
+  const [runtimeSaving, setRuntimeSaving] = useState(false);
+  const [runtimeNotice, setRuntimeNotice] = useState("");
+  const [transcribeTask, setTranscribeTask] = useState<ProjectTaskRecord | null>(null);
+  const [transcribeBusy, setTranscribeBusy] = useState(false);
+
+  useEffect(() => {
+    if (inspector !== "manage" || !desktopClient || !taskClient || !syncTimeline.project_id) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof globalThis.setTimeout> | null = null;
+    void desktopClient.localRuntime().then((payload) => {
+      if (!cancelled) setRuntimeSettings(payload);
+    }).catch(() => undefined);
+    const poll = () => {
+      void taskClient.list(syncTimeline.project_id).then((tasks) => {
+        if (cancelled) return;
+        const latest = tasks.find((row) => row.type === "transcribe") ?? null;
+        setTranscribeTask(latest);
+        if (latest && canCancelTask(latest)) {
+          timer = globalThis.setTimeout(poll, 2500);
+        }
+      }).catch(() => undefined);
+    };
+    poll();
+    return () => {
+      cancelled = true;
+      if (timer !== null) globalThis.clearTimeout(timer);
+    };
+  }, [desktopClient, inspector, syncTimeline.project_id, taskClient]);
+
+  const transcribeActive = Boolean(transcribeTask && canCancelTask(transcribeTask));
+  const transcribeDone = typeof transcribeTask?.progress?.done === "number" ? transcribeTask.progress.done : null;
+  const transcribeTotal = typeof transcribeTask?.progress?.total === "number" && transcribeTask.progress.total > 0 ? transcribeTask.progress.total : null;
+
+  async function toggleManageRuntime(field: "auto_transcribe_after_sync" | "local_vision_enabled" | "identity", checked: boolean): Promise<void> {
+    if (!desktopClient || runtimeSaving) return;
+    setRuntimeSaving(true);
+    setRuntimeNotice("");
+    try {
+      let next: LocalRuntimePayload;
+      if (field === "identity") {
+        next = await desktopClient.updateLocalRuntime({
+          action: "set",
+          face_identity_enabled: checked,
+          speaker_identity_enabled: checked,
+        });
+        if (checked) {
+          next = await desktopClient.updateLocalRuntime({ action: "prepare_identity", kind: "face" });
+          next = await desktopClient.updateLocalRuntime({ action: "prepare_identity", kind: "speaker" });
+        }
+      } else {
+        next = await desktopClient.updateLocalRuntime({ action: "set", [field]: checked });
+        if (field === "local_vision_enabled" && checked) {
+          next = await desktopClient.updateLocalRuntime({ action: "prepare" });
+        }
+      }
+      setRuntimeSettings(next);
+    } catch (error) {
+      setRuntimeNotice(errorMessage(error));
+    } finally {
+      setRuntimeSaving(false);
+    }
+  }
+
+  async function startManageTranscribe(): Promise<void> {
+    if (!taskClient || !syncTimeline.project_id || transcribeBusy || transcribeActive) return;
+    setTranscribeBusy(true);
+    setRuntimeNotice("");
+    try {
+      const created = await taskClient.submit(syncTimeline.project_id, {
+        type: "transcribe",
+        targets: { scope: "project_takes" },
+        idempotencyKey: `desktop:transcribe-takes:${Date.now()}`,
+        actor: "desktop",
+      });
+      setTranscribeTask(created);
+      onTaskSubmitted?.();
+    } catch (error) {
+      setRuntimeNotice(errorMessage(error));
+    } finally {
+      setTranscribeBusy(false);
+    }
+  }
+
+  async function cancelManageTranscribe(): Promise<void> {
+    if (!taskClient || !syncTimeline.project_id || !transcribeTask || !canCancelTask(transcribeTask) || transcribeBusy) return;
+    setTranscribeBusy(true);
+    setRuntimeNotice("");
+    try {
+      const updated = await taskClient.cancel(syncTimeline.project_id, transcribeTask.task_id);
+      setTranscribeTask(updated);
+    } catch (error) {
+      setRuntimeNotice(errorMessage(error));
+    } finally {
+      setTranscribeBusy(false);
+    }
+  }
   const monitorStageWidth = Math.max(320, (deskSize.width || 1180) - (inspectorOpen ? inspectorWidth + 7 : 0));
   const isPortraitFootage = videoAspect !== null && videoAspect < 0.92;
   const gridColumns = viewKind === "single"
@@ -217,10 +345,26 @@ export function SyncInspectionWorkbench({ syncTimeline, baseUrl, onMulticamSync,
   const narrowGridColumns = isPortraitFootage ? Math.min(3, gridColumns) : Math.min(2, gridColumns);
   const [selectedTriageMediaId, setSelectedTriageMediaId] = useState<string>("");
   const [triageCursorIndex, setTriageCursorIndex] = useState(0);
+  const [spotCheckIndex, setSpotCheckIndex] = useState(-1);
   const clipInspectorButton = useRef<HTMLButtonElement>(null);
-  const audioInspectorButton = useRef<HTMLButtonElement>(null);
   const inspectorId = useId();
-  const recordingStatus = syncRecordingStatusLabel(syncTimeline);
+
+  const spotChecks = syncTimeline.spot_checks ?? [];
+  const activeSpotCheck = spotCheckIndex >= 0 && spotCheckIndex < spotChecks.length ? spotChecks[spotCheckIndex] : null;
+
+  function jumpToSpotCheck(nextIndex: number): void {
+    if (!spotChecks.length) return;
+    const normalized = ((nextIndex % spotChecks.length) + spotChecks.length) % spotChecks.length;
+    setSpotCheckIndex(normalized);
+    const target = spotChecks[normalized];
+    setPlaying(false);
+    setCursor(clamp(toFrame(target.timeline_start, rate), 0, Math.max(0, totalFrames - 1)));
+    if (target.track_id) setTrackId(target.track_id);
+    if (target.kind === "low_confidence_wav" && target.media_id) {
+      setSelectedTriageMediaId(target.media_id);
+      setInspector("audio");
+    }
+  }
 
   const triageTargets = useMemo(() => {
     const items: Array<
@@ -239,9 +383,8 @@ export function SyncInspectionWorkbench({ syncTimeline, baseUrl, onMulticamSync,
   }, [syncTimeline.anomalies, syncTimeline.recordings, rate]);
 
   function closeInspector() {
-    const trigger = inspector === "audio" ? audioInspectorButton : clipInspectorButton;
     setInspector(null);
-    trigger.current?.focus();
+    clipInspectorButton.current?.focus();
   }
 
   useEffect(() => {
@@ -337,7 +480,8 @@ export function SyncInspectionWorkbench({ syncTimeline, baseUrl, onMulticamSync,
   }
 
   useEffect(() => {
-    resumeOnAngleChange.current = false;
+    setPlaying(false);
+    clockAnchorRef.current = null;
     setCursor(firstClipFrame(firstPosition, rate));
     setSeekRevision(value => value + 1);
     setPreviewHeight(readMonitorSize(syncTimeline.project_id, "preview-height"));
@@ -381,21 +525,29 @@ export function SyncInspectionWorkbench({ syncTimeline, baseUrl, onMulticamSync,
     const failed = Boolean(video?.error);
     setPlaybackError(failed ? "媒体读取或解码失败，请检查本机绑定或该视频编码。" : "");
     seeking.current = false;
-    if (!resumeOnAngleChange.current || !video || failed) {
-      resumeOnAngleChange.current = false;
-      setPlaying(false);
-      if (video && !video.paused) {
-        seeking.current = true;
-        video.pause();
-      }
+    if (failed && video && !video.paused) {
+      seeking.current = true;
+      video.pause();
     }
   }, [playbackKey, selectedTrackId]);
 
-  const target = useRef({ sourceTime, clip, cursor, selectedTrackId });
-  target.current = { sourceTime, clip, cursor, selectedTrackId };
+  const target = useRef({ sourceTime, clip, cursor, selectedTrackId, rate, totalFrames });
+  target.current = { sourceTime, clip, cursor, selectedTrackId, rate, totalFrames };
+
+  const playVideo = useCallback((video: HTMLVideoElement) => {
+    void video.play().catch((error: unknown) => {
+      if (video !== videoRef.current || (error instanceof DOMException && error.name === "AbortError")) return;
+      setPlaybackError("原片无法开始播放，请检查媒体状态。");
+    });
+  }, []);
+
   const seekMedia = useCallback((video: HTMLVideoElement) => {
     if (video !== videoRef.current || !target.current.clip || video.readyState < 1) return;
     const wanted = Math.max(0, Math.min(target.current.sourceTime, Number.isFinite(video.duration) ? video.duration - 0.000001 : Infinity));
+    if (Math.abs(video.currentTime - wanted) <= 0.04 && playingRef.current && !video.paused) {
+      seeking.current = false;
+      return;
+    }
     if (Math.abs(video.currentTime - wanted) <= 0.0000001) {
       seeking.current = false;
       return;
@@ -403,6 +555,68 @@ export function SyncInspectionWorkbench({ syncTimeline, baseUrl, onMulticamSync,
     seeking.current = true;
     video.currentTime = wanted;
   }, []);
+
+  const syncPlayingVideo = useCallback((video: HTMLVideoElement) => {
+    if (!playingRef.current || video !== videoRef.current || video.readyState < 1 || video.seeking) return;
+    if (video.paused) playVideo(video);
+  }, [playVideo]);
+
+  // Independent NLE master clock: keeps playback rolling seamlessly anywhere on the
+  // timeline — across empty gaps, clip cuts, and camera switches — so Play/Space
+  // ALWAYS works regardless of whether the listening camera has a clip under playhead.
+  useEffect(() => {
+    if (!playing) {
+      clockAnchorRef.current = null;
+      return;
+    }
+    const fps = rate.numerator / Math.max(1, rate.denominator);
+    clockAnchorRef.current = { frame: target.current.cursor, timeMs: performance.now() };
+    let bufferStartMs: number | null = null;
+    let rafId = 0;
+    const tick = (now: number) => {
+      const video = videoRef.current;
+      const active = target.current.clip;
+      // When the listening clip's video is actively playing smoothly, anchor wall clock to video clock.
+      if (video && active && !video.paused && !video.seeking && !seeking.current && video.readyState >= 2 && !video.error) {
+        bufferStartMs = null;
+        const videoFrame = clamp(toFrame(active.timeline_start + video.currentTime, target.current.rate), 0, target.current.totalFrames - 1);
+        clockAnchorRef.current = { frame: videoFrame, timeMs: now };
+        if (videoFrame !== target.current.cursor) {
+          setCursor(videoFrame);
+        }
+      } else if (video && active && !video.error && !video.ended && (video.seeking || seeking.current || video.readyState < 2)) {
+        // Hold steady briefly while the active clip seeks/buffers to avoid backward snap; free-run if stalled > 700ms.
+        if (bufferStartMs === null) bufferStartMs = now;
+        if (now - bufferStartMs < 700) {
+          clockAnchorRef.current = { frame: target.current.cursor, timeMs: now };
+        } else {
+          const anchor = clockAnchorRef.current ?? { frame: target.current.cursor, timeMs: now };
+          clockAnchorRef.current = anchor;
+          const elapsedSec = Math.max(0, (now - anchor.timeMs) / 1000);
+          const nextFrame = clamp(Math.floor(anchor.frame + elapsedSec * fps), 0, target.current.totalFrames - 1);
+          if (nextFrame !== target.current.cursor) setCursor(nextFrame);
+          if (nextFrame >= target.current.totalFrames - 1) { setPlaying(false); return; }
+        }
+      } else {
+        bufferStartMs = null;
+        const anchor = clockAnchorRef.current ?? { frame: target.current.cursor, timeMs: now };
+        clockAnchorRef.current = anchor;
+        const elapsedSec = Math.max(0, (now - anchor.timeMs) / 1000);
+        const nextFrame = clamp(Math.floor(anchor.frame + elapsedSec * fps), 0, target.current.totalFrames - 1);
+        if (nextFrame !== target.current.cursor) {
+          setCursor(nextFrame);
+        }
+        if (nextFrame >= target.current.totalFrames - 1) {
+          setPlaying(false);
+          return;
+        }
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [playing, rate.numerator, rate.denominator]);
+
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
@@ -413,11 +627,13 @@ export function SyncInspectionWorkbench({ syncTimeline, baseUrl, onMulticamSync,
     let stopped = false, callback = 0, lastUpdate = 0;
     const frame = (now: number, metadata: VideoFrameCallbackMetadata) => {
       if (stopped) return;
-      if (video.paused || now - lastUpdate >= 100) {
+      if (video.paused || now - lastUpdate >= 80) {
         setPresented({ source: playbackKey, seconds: metadata.mediaTime });
         if (video === videoRef.current && !video.paused && !video.seeking && !seeking.current
-          && !resumeOnAngleChange.current && target.current.clip) {
-          setCursor(clamp(toFrame(target.current.clip.timeline_start + metadata.mediaTime, rate), 0, totalFrames - 1));
+          && playingRef.current && target.current.clip) {
+          const next = clamp(toFrame(target.current.clip.timeline_start + metadata.mediaTime, rate), 0, totalFrames - 1);
+          clockAnchorRef.current = { frame: next, timeMs: performance.now() };
+          setCursor(next);
         }
         lastUpdate = now;
       }
@@ -426,14 +642,13 @@ export function SyncInspectionWorkbench({ syncTimeline, baseUrl, onMulticamSync,
     callback = video.requestVideoFrameCallback(frame);
     return () => { stopped = true; video.cancelVideoFrameCallback(callback); };
   }, [playbackKey, selectedTrackId, rate, totalFrames]);
+
   const onSeek = useCallback((frame: number, camera?: string) => {
     const targetFrame = Math.round(frame);
     const next = clamp(compactView ? toMasterFrame(targetFrame, reviewGaps) : targetFrame, 0, totalFrames - 1);
     if (next !== target.current.cursor || (camera && camera !== target.current.selectedTrackId)) {
-      resumeOnAngleChange.current = false;
-      seeking.current = true;
-      videoRef.current?.pause();
-      setPlaying(false);
+      seeking.current = Boolean(videoRef.current && target.current.clip);
+      clockAnchorRef.current = playingRef.current ? { frame: next, timeMs: performance.now() } : null;
       setCursor(next);
       setSeekRevision(value => value + 1);
     }
@@ -460,41 +675,53 @@ export function SyncInspectionWorkbench({ syncTimeline, baseUrl, onMulticamSync,
     }
     setShowOriginalGaps(!showOriginalGaps);
   }
-  const playVideo = useCallback((video: HTMLVideoElement) => {
-    void video.play().catch((error: unknown) => {
-      if (video !== videoRef.current || (error instanceof DOMException && error.name === "AbortError")) return;
-      setPlaying(false);
-      setPlaybackError("原片无法开始播放，请检查媒体状态。");
-    });
-  }, []);
-  const resumeAnglePlayback = useCallback((video: HTMLVideoElement) => {
-    if (!resumeOnAngleChange.current || video !== videoRef.current || video.readyState < 1 || video.seeking) return;
-    resumeOnAngleChange.current = false;
-    if (video.paused) playVideo(video);
-  }, [playVideo]);
+
   useEffect(() => {
     const video = videoRef.current;
     if (!video || video.error) return;
     seekMedia(video);
-    resumeAnglePlayback(video);
-  }, [seekRevision, playbackKey, selectedTrackId, seekMedia, resumeAnglePlayback]);
-  const togglePlay = useCallback(() => {
-    const video = videoRef.current;
-    if (video?.paused) playVideo(video);
-    else video?.pause();
-  }, [playVideo]);
+    if (playing) syncPlayingVideo(video);
+    else if (!video.paused) {
+      seeking.current = true;
+      video.pause();
+    }
+  }, [seekRevision, playbackKey, selectedTrackId, playing, seekMedia, syncPlayingVideo]);
 
-  function selectAngle(id: string): void {
-    if (id === selectedTrackId) return;
+  const togglePlay = useCallback(() => {
+    if (playingRef.current) {
+      setPlaying(false);
+      const video = videoRef.current;
+      if (video && !video.paused) {
+        seeking.current = true;
+        video.pause();
+      }
+      return;
+    }
+    if (target.current.cursor >= target.current.totalFrames - 1) {
+      const reset = firstClipFrame(firstPosition, target.current.rate);
+      setCursor(reset);
+      clockAnchorRef.current = { frame: reset, timeMs: performance.now() };
+      setSeekRevision(value => value + 1);
+    } else {
+      clockAnchorRef.current = { frame: target.current.cursor, timeMs: performance.now() };
+    }
+    setPlaying(true);
     const video = videoRef.current;
-    const wasPlaying = Boolean(playing && video && clip && !video.paused);
-    const frame = wasPlaying && video && clip
-      ? clamp(toFrame(clip.timeline_start + video.currentTime, rate), 0, totalFrames - 1) : cursor;
-    const newClip = activeClip(indices.get(id), toSeconds(frame, rate));
-    resumeOnAngleChange.current = wasPlaying && Boolean(mediaUrl(newClip));
-    if (wasPlaying) setCursor(frame);
+    if (video && video.paused && video.readyState >= 1) {
+      playVideo(video);
+    }
+  }, [firstPosition, playVideo]);
+
+  const selectAngle = useCallback((id: string) => {
+    if (id === target.current.selectedTrackId) return;
+    const video = videoRef.current;
+    if (playingRef.current && video && target.current.clip && !video.paused) {
+      const frame = clamp(toFrame(target.current.clip.timeline_start + video.currentTime, target.current.rate), 0, target.current.totalFrames - 1);
+      clockAnchorRef.current = { frame, timeMs: performance.now() };
+      setCursor(frame);
+    }
     setTrackId(id);
-  }
+  }, []);
 
   function toggleSingleAngle(id: string): void {
     selectAngle(id);
@@ -503,9 +730,9 @@ export function SyncInspectionWorkbench({ syncTimeline, baseUrl, onMulticamSync,
       : { kind: "single", trackId: id, previous: current.kind === "single" ? current.previous : current });
   }
 
-  // Pro-editor shortcuts: 1-6 switch camera angle, J/K/L shuttle/pause/play
-  const editorKeysRef = useRef({ tracks, selectAngle, togglePlay, onSeek, cursor, rate, playing });
-  editorKeysRef.current = { tracks, selectAngle, togglePlay, onSeek, cursor, rate, playing };
+  // Pro-editor shortcuts: Space play/pause anywhere, 1-6 switch camera, J/K/L shuttle, Left/Right step
+  const editorKeysRef = useRef({ tracks, selectAngle, togglePlay, onSeek, cursor, rate, playing, compactView, reviewGaps });
+  editorKeysRef.current = { tracks, selectAngle, togglePlay, onSeek, cursor, rate, playing, compactView, reviewGaps };
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return;
@@ -513,6 +740,13 @@ export function SyncInspectionWorkbench({ syncTimeline, baseUrl, onMulticamSync,
       const el = event.target as HTMLElement | null;
       if (el?.closest("input, textarea, select, [contenteditable=true]")) return;
       const current = editorKeysRef.current;
+      if (event.key === " ") {
+        // Leave clip buttons inside the track surface to native activation, and avoid double-triggering if viewport already handled Space.
+        if (event.defaultPrevented || el?.closest(".multicam-sync-clip")) return;
+        event.preventDefault();
+        current.togglePlay();
+        return;
+      }
       if (/^[1-6]$/.test(event.key)) {
         const targetTrack = current.tracks[Number(event.key) - 1];
         if (targetTrack) {
@@ -528,7 +762,13 @@ export function SyncInspectionWorkbench({ syncTimeline, baseUrl, onMulticamSync,
         if (!current.playing) { event.preventDefault(); current.togglePlay(); }
       } else if (lower === "j") {
         event.preventDefault();
-        current.onSeek(current.cursor - toFrame(1, current.rate));
+        const curReview = current.compactView ? toReviewFrame(current.cursor, current.reviewGaps) : current.cursor;
+        current.onSeek(curReview - toFrame(1, current.rate));
+      } else if ((event.key === "ArrowLeft" || event.key === "ArrowRight") && !event.defaultPrevented && !el?.closest(".sync-working-surface")) {
+        event.preventDefault();
+        const step = event.shiftKey ? toFrame(1, current.rate) : 1;
+        const curReview = current.compactView ? toReviewFrame(current.cursor, current.reviewGaps) : current.cursor;
+        current.onSeek(curReview + (event.key === "ArrowRight" ? step : -step));
       }
     };
     globalThis.addEventListener("keydown", onKeyDown);
@@ -613,12 +853,12 @@ export function SyncInspectionWorkbench({ syncTimeline, baseUrl, onMulticamSync,
     video: videoRef,
     onLoadedMetadata(event) {
         seekMedia(event.currentTarget);
-        resumeAnglePlayback(event.currentTarget);
+        syncPlayingVideo(event.currentTarget);
     },
     onSeeked(event) {
         if (event.currentTarget !== videoRef.current) return;
         seeking.current = false;
-        resumeAnglePlayback(event.currentTarget);
+        syncPlayingVideo(event.currentTarget);
     },
     onPlay(event) {
       if (event.currentTarget === videoRef.current) setPlaying(true);
@@ -626,23 +866,32 @@ export function SyncInspectionWorkbench({ syncTimeline, baseUrl, onMulticamSync,
     onPause(event) {
         const video = event.currentTarget;
         if (video !== videoRef.current) return;
-        if (seeking.current || video.seeking || resumeOnAngleChange.current) return;
+        if (seeking.current || video.seeking) return;
+        // If clip reached its natural end while playing, let the master rAF clock continue smoothly into the next gap/clip.
+        if (playingRef.current && video.ended) return;
         setPlaying(false);
         setCursor(clamp(toFrame(clip.timeline_start + video.currentTime, rate), 0, totalFrames - 1));
     },
     onEnded(event) {
-      if (event.currentTarget === videoRef.current) setPlaying(false);
+      if (event.currentTarget !== videoRef.current) return;
+      if (playingRef.current && target.current.cursor < target.current.totalFrames - 1) {
+        const endFrame = clamp(toFrame(clip.timeline_start + clip.duration, rate) + 1, 0, totalFrames - 1);
+        clockAnchorRef.current = { frame: endFrame, timeMs: performance.now() };
+        setCursor(endFrame);
+      } else {
+        setPlaying(false);
+      }
     },
     onTimeUpdate(event) {
         const video = event.currentTarget;
-        if (video !== videoRef.current || video.paused || video.seeking || seeking.current || resumeOnAngleChange.current) return;
+        if (video !== videoRef.current || video.paused || video.seeking || seeking.current || !playingRef.current) return;
         if (selectedVisible && typeof video.requestVideoFrameCallback === "function") return;
-        setCursor(clamp(toFrame(clip.timeline_start + video.currentTime, rate), 0, totalFrames - 1));
+        const next = clamp(toFrame(clip.timeline_start + video.currentTime, rate), 0, totalFrames - 1);
+        clockAnchorRef.current = { frame: next, timeMs: performance.now() };
+        setCursor(next);
     },
     onError(event) {
         if (event.currentTarget !== videoRef.current) return;
-        resumeOnAngleChange.current = false;
-        setPlaying(false);
         setPlaybackError("媒体读取或解码失败，请检查本机绑定或该视频编码。");
     },
   } : undefined;
@@ -654,81 +903,104 @@ export function SyncInspectionWorkbench({ syncTimeline, baseUrl, onMulticamSync,
           {showDelivery ? <h2>同步母版</h2> : null}
           <span>{syncTimeline.cameras.length} 机位 · {syncTimeline.clip_count.toLocaleString()} 个片段</span>
           {selectedTrack && <span className="sync-monitor-listening">监听 {selectedTrack.label}</span>}
-          {recordingsAvailable ? (
-            <button
-              type="button"
-              ref={audioInspectorButton}
-              className="sync-recording-status"
-              data-state={recordingStatus.state}
-              title="查看、试听或对齐同期录音"
-              aria-expanded={inspector === "audio"}
-              aria-controls={inspector === "audio" ? inspectorId : undefined}
-              onClick={() => setInspector((current) => current === "audio" ? null : "audio")}
-            >
-              {recordingStatus.label}
-            </button>
-          ) : (
-            <span className="sync-recording-status" data-state={recordingStatus.state}>{recordingStatus.label}</span>
-          )}
         </div>
         <div className="multicam-sync-inspection-meta">
           {viewKind === "single" && <button type="button" className="secondary" onClick={() => setMonitorView({ kind: "all" })}>返回全部机位</button>}
-          {viewKind === "all" && (emptyTrackCount > 0 || hideEmptyAngles) && tracks.length >= 3 && (
+          {((viewKind === "all" && (emptyTrackCount > 0 || hideEmptyAngles) && tracks.length >= 3) || reviewGaps.length > 0) && (
+            <div className="sync-header-view-group" role="group" aria-label="视图选项">
+              {viewKind === "all" && (emptyTrackCount > 0 || hideEmptyAngles) && tracks.length >= 3 && (
+                <button
+                  type="button"
+                  className="secondary sync-active-only-toggle"
+                  aria-pressed={hideEmptyAngles}
+                  title="隐藏当前播放头处没有片段的空档机位，放大正在开机的机位画面"
+                  onClick={() => setHideEmptyAngles((value) => !value)}
+                >
+                  {hideEmptyAngles ? `仅看开机 (${activeTracksAtPlayhead.length}/${tracks.length})` : "仅看开机"}
+                </button>
+              )}
+              {reviewGaps.length > 0 && (
+                <button
+                  type="button"
+                  className="secondary sync-gap-toggle"
+                  aria-pressed={compactView}
+                  title="只去除所有机位都停拍的间隙"
+                  onClick={toggleGaps}
+                >
+                  {compactView ? "显示原始间隙" : "收紧停拍间隙"}
+                </button>
+              )}
+            </div>
+          )}
+          <button
+            type="button"
+            className="secondary sync-inspector-toggle"
+            ref={clipInspectorButton}
+            aria-expanded={inspector === "clip" || inspector === "audio"}
+            aria-controls={inspectorOpen ? inspectorId : undefined}
+            onClick={() => setInspector((current) => (current === "clip" || current === "audio") ? null : "clip")}
+          >
+            {baseUrl ? "音轨与偏移" : "片段信息"}
+          </button>
+          {baseUrl && (
             <button
               type="button"
-              className="secondary sync-active-only-toggle"
-              aria-pressed={hideEmptyAngles}
-              title="隐藏当前播放头处没有片段的空档机位，放大正在开机的机位画面"
-              onClick={() => setHideEmptyAngles((value) => !value)}
+              className="secondary sync-manage-toggle"
+              aria-expanded={inspector === "manage"}
+              aria-controls={inspectorOpen ? inspectorId : undefined}
+              onClick={() => setInspector((current) => current === "manage" ? null : "manage")}
             >
-              {hideEmptyAngles ? `仅看开机机位 (${activeTracksAtPlayhead.length}/${tracks.length})` : "仅看开机机位"}
+              同步与整理
             </button>
           )}
-          <button type="button" className="secondary sync-inspector-toggle" ref={clipInspectorButton}
-            aria-expanded={inspector === "clip"} aria-controls={inspector === "clip" ? inspectorId : undefined}
-            onClick={() => setInspector(current => current === "clip" ? null : "clip")}>{baseUrl ? "微调同步偏移…" : "片段信息"}</button>
-          {(reviewGaps.length > 0 || onOpenSyncTask) && <details className="sync-more-menu"
-            onToggle={handleDetailsMenuToggle}
-            onBlur={handleDetailsMenuBlur}
-            onKeyDown={(event) => {
-              if (event.key !== "Escape") return;
-              event.preventDefault();
-              event.stopPropagation();
-              event.currentTarget.removeAttribute("open");
-              event.currentTarget.querySelector("summary")?.focus();
-            }}>
-            <summary aria-label="更多同步检查选项">⋯</summary>
-            <div className="sync-more-menu-popover">
-              {reviewGaps.length > 0 && <button type="button" className="sync-gap-toggle secondary" aria-pressed={compactView}
-                title="只去除所有机位都停拍的间隙" onClick={(event) => { closeDetailsMenu(event.currentTarget); toggleGaps(); }}>{compactView ? "显示原始停拍间隙" : "自动收紧停拍间隙"}</button>}
-              {onOpenSyncTask && <button type="button" className="secondary" onClick={(event) => { closeDetailsMenu(event.currentTarget); onOpenSyncTask(); }}>查看同步进度与重新同步</button>}
-            </div>
-          </details>}
           {onOpenDelivery && <button type="button" className="sync-delivery-cta" onClick={onOpenDelivery}>导出到剪辑软件…</button>}
         </div>
       </header>
 
-      {triageTargets.length > 0 && (
-        <div className="sync-triage-bar" role="region" aria-label="同步异常分诊">
-          <span className="sync-triage-counts">
-            {(syncTimeline.anomalies?.counts.recording_needs_review ?? 0) > 0 && (
-              <span>需核对录音 {syncTimeline.anomalies?.counts.recording_needs_review}</span>
+      {(triageTargets.length > 0 || spotChecks.length > 0) && (
+        <div className="sync-triage-bar" role="region" aria-label="同步抽检与异常分诊">
+          <div className="sync-triage-left">
+            {triageTargets.length > 0 && (
+              <span className="sync-triage-counts">
+                {(syncTimeline.anomalies?.counts.recording_needs_review ?? 0) > 0 && (
+                  <span>需核对录音 {syncTimeline.anomalies?.counts.recording_needs_review}</span>
+                )}
+                {(syncTimeline.anomalies?.counts.recording_unmatched ?? 0) > 0 && (
+                  <span>未匹配录音 {syncTimeline.anomalies?.counts.recording_unmatched}</span>
+                )}
+                {(syncTimeline.anomalies?.counts.unknown_camera ?? 0) > 0 && (
+                  <span>未分类机位 {syncTimeline.anomalies?.counts.unknown_camera}</span>
+                )}
+              </span>
             )}
-            {(syncTimeline.anomalies?.counts.recording_unmatched ?? 0) > 0 && (
-              <span>未匹配录音 {syncTimeline.anomalies?.counts.recording_unmatched}</span>
+            {spotChecks.length > 0 && (
+              <span className="sync-spot-check-summary" title={activeSpotCheck?.detail || "按拍摄日开拍、大停拍恢复点与录音低置信度点快速抽检整剧同步"}>
+                {activeSpotCheck
+                  ? <>抽检 <strong>{spotCheckIndex + 1}/{spotChecks.length}</strong> · {activeSpotCheck.label} · <code>{activeSpotCheck.master_tc}</code></>
+                  : <>快速抽检 <strong>{spotChecks.length}</strong> 个关键锚点（开拍 / 停拍恢复 / 录音边界）</>}
+              </span>
             )}
-            {(syncTimeline.anomalies?.counts.unknown_camera ?? 0) > 0 && (
-              <span>未分类机位 {syncTimeline.anomalies?.counts.unknown_camera}</span>
-            )}
-          </span>
+          </div>
           <div className="sync-triage-actions">
-            <button type="button" className="secondary" onClick={() => jumpToTriage(triageCursorIndex - 1)}>上一异常</button>
-            <button type="button" className="secondary" onClick={() => jumpToTriage(triageCursorIndex + 1)}>下一异常</button>
+            {spotChecks.length > 0 && (
+              <>
+                <button type="button" className="secondary" onClick={() => jumpToSpotCheck(spotCheckIndex <= 0 ? spotChecks.length - 1 : spotCheckIndex - 1)}>上一抽检</button>
+                <button type="button" className="secondary" onClick={() => jumpToSpotCheck(spotCheckIndex + 1)}>
+                  {spotCheckIndex < 0 ? "开始抽检" : "下一抽检"}
+                </button>
+              </>
+            )}
+            {triageTargets.length > 0 && (
+              <>
+                <button type="button" className="secondary" onClick={() => jumpToTriage(triageCursorIndex - 1)}>上一异常</button>
+                <button type="button" className="secondary" onClick={() => jumpToTriage(triageCursorIndex + 1)}>下一异常</button>
+              </>
+            )}
           </div>
         </div>
       )}
 
-      <div className="sync-inspection-desk" data-inspector={inspector && (inspector === "clip" || recordingsAvailable) || undefined}
+      <div className="sync-inspection-desk" data-inspector={inspectorOpen ? inspector ?? undefined : undefined}
         style={{ "--sync-inspector-width": `${inspectorWidth}px` } as CSSProperties}>
       <div className="multicam-sync-inspection-canvas" ref={canvasRef}
         style={{ "--sync-preview-height": `${pictureHeight}px` } as CSSProperties}>
@@ -746,11 +1018,12 @@ export function SyncInspectionWorkbench({ syncTimeline, baseUrl, onMulticamSync,
                 data-listening={active ? "" : undefined} data-empty={!item ? "" : undefined} hidden={active && !selectedVisible}
                 onDoubleClick={() => { if (item) toggleSingleAngle(track.track_id); }}
                 style={{ "--camera-color": cameraColor(track.camera) } as CSSProperties}>
-                <div className="sync-camera-picture">
+                <div className="sync-camera-picture" onClick={() => { if (item) selectAngle(track.track_id); }}>
                   {item && url
                     ? <SyncAnglePreview key={`${item.clip_id}:${item.timeline_start}:${url}`}
                         src={url} sourceTime={sourcePosition(item, position)} playing={playing}
                         muteListening={active && inspector === "audio" && followingRecording && !splitPanAudition}
+                        fallbackAudio={!clip && playing && track.track_id === activeTracksAtPlayhead[0]?.track_id}
                         panLeft={active && inspector === "audio" && followingRecording && splitPanAudition}
                         clock={active ? clock : undefined}
                         onVideoAspect={handleVideoAspect} />
@@ -805,11 +1078,11 @@ export function SyncInspectionWorkbench({ syncTimeline, baseUrl, onMulticamSync,
           rememberMonitorSize(syncTimeline.project_id, "preview-height", height);
         }}><span aria-hidden="true" /></div>
       <SyncTimelineViewport key={`${syncTimeline.project_id}:${compactView}`} timeline={reviewTimeline} rate={rate} frameAccurate={Boolean(confirmedRate)}
-        cursor={reviewCursor} trackId={selectedTrack?.track_id ?? ""} playing={playing} canPlay={Boolean(playbackUrl)}
-        onSeek={onSeek} onTogglePlay={togglePlay}
+        cursor={reviewCursor} trackId={selectedTrack?.track_id ?? ""} playing={playing} canPlay={totalFrames > 1}
+        onSeek={onSeek} onSelectTrack={selectAngle} onTogglePlay={togglePlay}
         onOpenRecordings={recordingsAvailable ? () => setInspector("audio") : undefined} />
       </div>
-      {inspector && (inspector === "clip" || recordingsAvailable) && <>
+      {inspectorOpen && <>
         <div className="sync-inspection-grip" role="separator" aria-label="调整检查器宽度" aria-orientation="vertical"
           aria-valuemin={minInspectorWidth} aria-valuemax={maxInspectorWidth} aria-valuenow={inspectorWidth}
           aria-controls={inspectorId} tabIndex={0}
@@ -843,7 +1116,17 @@ export function SyncInspectionWorkbench({ syncTimeline, baseUrl, onMulticamSync,
           if (event.key === "Escape" && !event.nativeEvent.isComposing) { event.stopPropagation(); closeInspector(); }
         }}>
           <header>
-            <h3>{inspector === "clip" ? "片段信息" : "同期录音"}</h3>
+            {baseUrl ? (
+              <div className="sync-inspector-tabs" role="tablist" aria-label="检查器模式">
+                <button type="button" role="tab" aria-selected={inspector === "clip"} onClick={() => setInspector("clip")}>片段偏移</button>
+                {(recordingsAvailable || onAlignRecordings) && (
+                  <button type="button" role="tab" aria-selected={inspector === "audio"} onClick={() => setInspector("audio")}>同期录音</button>
+                )}
+                <button type="button" role="tab" aria-selected={inspector === "manage"} onClick={() => setInspector("manage")}>同步整理</button>
+              </div>
+            ) : (
+              <h3>片段信息</h3>
+            )}
             <button type="button" className="secondary" aria-label="关闭检查器" onClick={closeInspector}>收起</button>
           </header>
           {inspector === "clip" ? <div className="multicam-sync-details">
@@ -977,17 +1260,132 @@ export function SyncInspectionWorkbench({ syncTimeline, baseUrl, onMulticamSync,
             ) : null}
             <div className="sync-master-info">
               <span>{syncTimeline.cameras.length ? `${syncTimeline.cameras.join(" / ")} 机位` : "暂无已识别机位"}</span>
-              {onMulticamSync && <button type="button" className="secondary" onClick={onMulticamSync}>重新同步</button>}
             </div>
-          </div> : baseUrl && syncTimeline.recordings && <SyncRecordingMonitor baseUrl={baseUrl} timeline={syncTimeline}
-            cursor={cursor} rate={confirmedRate} playingVideo={playing} onFollowChange={setFollowingRecording}
-            onSplitPanChange={setSplitPanAudition}
-            onTimelineUpdated={onTimelineUpdated}
-            selectedMediaId={selectedTriageMediaId}
-            clipWaveform={clipWaveform}
-            onSeekFrame={(frame) => onSeek(compactView ? toReviewFrame(frame, reviewGaps) : frame)}
-            onStartVideo={() => { const video = videoRef.current; if (video?.paused) playVideo(video); }}
-            onAudition={() => videoRef.current?.pause()} />}
+          </div> : inspector === "audio" ? (
+            baseUrl && syncTimeline.recordings ? (
+              <SyncRecordingMonitor
+                baseUrl={baseUrl}
+                timeline={syncTimeline}
+                cursor={cursor}
+                rate={confirmedRate}
+                playingVideo={playing}
+                onFollowChange={setFollowingRecording}
+                onSplitPanChange={setSplitPanAudition}
+                onTimelineUpdated={onTimelineUpdated}
+                onAlignRecordings={onAlignRecordings}
+                aligningRecordings={aligningRecordings}
+                selectedMediaId={selectedTriageMediaId}
+                clipWaveform={clipWaveform}
+                onSeekFrame={(frame) => onSeek(compactView ? toReviewFrame(frame, reviewGaps) : frame)}
+                onStartVideo={() => { const video = videoRef.current; if (video?.paused) playVideo(video); }}
+                onAudition={() => videoRef.current?.pause()}
+              />
+            ) : (
+              <div className="multicam-sync-details sync-manage-panel">
+                <p>当前项目尚未完成独立原 WAV 录音对齐。</p>
+                {onAlignRecordings && (
+                  <button type="button" disabled={aligningRecordings} onClick={onAlignRecordings}>
+                    {aligningRecordings ? "正在对轨…" : "立即自动对齐同期录音"}
+                  </button>
+                )}
+              </div>
+            )
+          ) : (
+            <div className="multicam-sync-details sync-manage-panel">
+              <section className="sync-manage-section" aria-label="对轨与目录">
+                <h4>对轨与素材目录</h4>
+                {onAlignRecordings && (
+                  <div className="sync-manage-action-row">
+                    <div>
+                      <strong>仅重新对齐同期录音</strong>
+                      <small>保留现有 {syncTimeline.clip_count.toLocaleString()} 条视频同步，只用刚杆引擎重跑独立 WAV 对轨，打包为干净麦位轨。</small>
+                    </div>
+                    <button type="button" disabled={aligningRecordings} onClick={onAlignRecordings}>
+                      {aligningRecordings ? "对轨中…" : "重新对轨"}
+                    </button>
+                  </div>
+                )}
+                <div className="sync-manage-secondary-actions">
+                  {onRepair && <button type="button" className="secondary" onClick={onRepair}>素材目录 / 换盘重连</button>}
+                  {onOpenSyncTask && <button type="button" className="secondary" onClick={onOpenSyncTask}>查看任务详情</button>}
+                </div>
+                {onMulticamSync && (
+                  <div className="sync-manage-danger-row">
+                    <small>重算全部视频在草稿区进行，完成后才替换当前母版，中途取消不影响现有同步。</small>
+                    <button type="button" className="secondary" onClick={onMulticamSync}>重算全部视频同步…</button>
+                  </div>
+                )}
+              </section>
+
+              <section className="sync-manage-section" aria-label="同步后后台整理">
+                <div className="sync-manage-section-head">
+                  <h4>同步后后台整理</h4>
+                  {transcribeActive ? (
+                    <button type="button" className="secondary" disabled={transcribeBusy} onClick={() => void cancelManageTranscribe()}>
+                      {transcribeBusy ? "停止中…" : "停止转写"}
+                    </button>
+                  ) : (
+                    <button type="button" className="secondary" disabled={transcribeBusy} onClick={() => void startManageTranscribe()}>
+                      {transcribeBusy ? "提交中…" : transcribeTask?.status === "completed" ? "补转未缓存 Take" : "立即转写对白"}
+                    </button>
+                  )}
+                </div>
+                <p className="sync-manage-hint">不影响同步工程交付；与「设置 → 本地 AI」共用同一套开关。</p>
+                <div className="sync-manage-toggles">
+                  <label className="sync-manage-toggle-row">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(runtimeSettings?.auto_transcribe_after_sync)}
+                      disabled={runtimeSaving || !runtimeSettings}
+                      onChange={(event) => void toggleManageRuntime("auto_transcribe_after_sync", event.target.checked)}
+                    />
+                    <span>
+                      <strong>同步后自动转写对白</strong>
+                      <small>每个 Take 转 1 条代表轨，完成后可按台词秒筛素材</small>
+                    </span>
+                  </label>
+                  <label className="sync-manage-toggle-row">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(runtimeSettings?.local_vision_enabled)}
+                      disabled={runtimeSaving || !runtimeSettings}
+                      onChange={(event) => void toggleManageRuntime("local_vision_enabled", event.target.checked)}
+                    />
+                    <span>
+                      <strong>画面与景别分析（按需）</strong>
+                      <small>后台识别特写/近景与动作</small>
+                    </span>
+                  </label>
+                  <label className="sync-manage-toggle-row">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(runtimeSettings?.face_identity_enabled || runtimeSettings?.speaker_identity_enabled)}
+                      disabled={runtimeSaving || !runtimeSettings}
+                      onChange={(event) => void toggleManageRuntime("identity", event.target.checked)}
+                    />
+                    <span>
+                      <strong>人脸与声纹演员归类（按需）</strong>
+                      <small>后台按演员自动聚合同角色镜头</small>
+                    </span>
+                  </label>
+                </div>
+                {transcribeActive ? (
+                  <div className="multicam-sync-progress">
+                    <div>
+                      <span>{transcribeTask?.message || "正在后台转写对白…"}</span>
+                      {transcribeDone !== null && transcribeTotal !== null ? <strong>{transcribeDone}/{transcribeTotal}</strong> : null}
+                    </div>
+                    {transcribeDone !== null && transcribeTotal !== null ? (
+                      <progress value={transcribeDone} max={transcribeTotal} aria-label="对白转写进度" />
+                    ) : null}
+                  </div>
+                ) : transcribeTask?.status === "completed" && onOpenTakes ? (
+                  <button type="button" className="secondary" onClick={onOpenTakes}>去 Take 镜次按台词搜素材</button>
+                ) : null}
+                {runtimeNotice ? <p className="multicam-sync-error" role="alert">{runtimeNotice}</p> : null}
+              </section>
+            </div>
+          )}
         </aside>
       </>}
       </div>

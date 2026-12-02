@@ -282,11 +282,17 @@ class AgentToolRegistry:
         highlights.sort(key=lambda row: {"ng": 0, "partial": 1, "usable": 2}.get(row["status"], 3))
 
         tasks: dict[str, list[dict[str, str]]] = {"active": [], "failed": []}
+        resolved_families: set[str] = set()
         for row in self.task_snapshot():
             status = row.get("status")
+            raw_type = str(row.get("type") or "")
+            family = "sync" if raw_type in {"multicam_sync", "align_recordings", "prepare_project"} else raw_type
+            if status == "completed":
+                resolved_families.add(family)
+                continue
             if status in ("queued", "running"):
                 bucket = tasks["active"]
-            elif status == "failed" and len(tasks["failed"]) < 10:
+            elif status == "failed" and family not in resolved_families and len(tasks["failed"]) < 10:
                 bucket = tasks["failed"]
             else:
                 continue

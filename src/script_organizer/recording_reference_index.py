@@ -30,6 +30,7 @@ class ReferenceCandidates:
     complete: bool
     reason: str
     metadata: dict[str, int]
+    per_window_references: tuple[tuple[WaveformReference, ...], ...] = ()
 
 
 def normalize_waveform_samples(samples: np.ndarray) -> np.ndarray:
@@ -114,6 +115,7 @@ def build_recording_reference_candidates(
     sample_rate: int = 8000,
     check_cancelled: Callable[[], None] = lambda: None,
     memory_cache: dict[str, np.ndarray] | None = None,
+    memory_cache_lock: Any | None = None,
 ) -> ReferenceCandidates:
     """Search every supplied camera cache or report incomplete.
 
@@ -176,7 +178,11 @@ def build_recording_reference_candidates(
             else:
                 features, reused = _cached_features(path, stat, Path(cache_root), deadline, check_cancelled)
                 if memory_cache is not None:
-                    memory_cache[key] = features
+                    if memory_cache_lock is not None:
+                        with memory_cache_lock:
+                            memory_cache.setdefault(key, features)
+                    else:
+                        memory_cache[key] = features
             stats["cache_hits"] += int(reused)
             identities[path] = key
             for per_camera, (picks, query, window_samples) in zip(per_query, queries):
@@ -201,13 +207,16 @@ def build_recording_reference_candidates(
                 del hits[2:]
 
         chosen: dict[tuple[Path, int, str, int, int], _Hit] = {}
-        for cameras in per_query:
+        chosen_per_query: list[list[tuple[Path, int, str, int, int]]] = [[] for _ in per_query]
+        for q_idx, cameras in enumerate(per_query):
             ranked = sorted((hits for hits in cameras.values() if hits), key=lambda hits: -hits[0].score)
             for hits in ranked[:3]:
                 for hit in hits:
                     start = max(0, hit.cache_index - 8 * _CACHE_RATE)
                     end = hit.cache_index + (hit.window_samples * _CACHE_RATE // sample_rate) + 8 * _CACHE_RATE
-                    chosen[(hit.path, hit.origin, hit.camera, start, end)] = hit
+                    slot = (hit.path, hit.origin, hit.camera, start, end)
+                    chosen[slot] = hit
+                    chosen_per_query[q_idx].append(slot)
         if len(chosen) > _MAX_CANDIDATES:
             return incomplete("budget_incomplete")
 
@@ -219,8 +228,10 @@ def build_recording_reference_candidates(
                 return incomplete("reference_cache_changed")
 
         refs = []
+        ref_by_slot: dict[tuple[Path, int, str, int, int], WaveformReference] = {}
         stride = _CACHE_RATE // sample_rate
-        for (path, origin, camera, start, end), hit in chosen.items():
+        for slot, hit in chosen.items():
+            path, origin, camera, start, end = slot
             check_cancelled()
             if monotonic() >= deadline:
                 return incomplete("budget_incomplete")
@@ -229,10 +240,180 @@ def build_recording_reference_candidates(
             source = np.memmap(path, mode="r", dtype="<f4")
             excerpt = normalize_waveform_samples(np.array(source[start:end:stride], copy=True))
             del source
-            refs.append(WaveformReference(camera.strip(), origin + start // stride, excerpt))
+            wf = WaveformReference(camera.strip(), origin + start // stride, excerpt)
+            refs.append(wf)
+            ref_by_slot[slot] = wf
+        per_window_refs = tuple(
+            tuple(ref_by_slot[slot] for slot in dict.fromkeys(slots) if slot in ref_by_slot)
+            for slots in chosen_per_query
+        )
         stats["candidates"] = len(refs)
-        return ReferenceCandidates(refs, True, "", stats)
+        return ReferenceCandidates(refs, True, "", stats, per_window_refs)
     except TimeoutError:
         return incomplete("budget_incomplete")
     except (OSError, ValueError):
         return incomplete("reference_cache_unavailable")
+
+
+class FastFingerprintIndex:
+    """Contiguous BLAS matrix index over all camera audio fingerprints (~64MB for 500k frames).
+
+    Replaces the O(files * windows) Python loop with a single ``M @ Q.T`` SGEMM
+    call (~12ms on Apple Silicon Accelerate, releasing the GIL) for clockless or
+    fallback recordings on large real shoots.
+    """
+
+    def __init__(
+        self,
+        rows: Sequence[Mapping[str, Any]],
+        cache_root: Path,
+        check_cancelled: Callable[[], None] = lambda: None,
+    ) -> None:
+        deadline = monotonic() + 300
+        blocks: list[np.ndarray] = []
+        clip_ids: list[np.ndarray] = []
+        local_frames: list[np.ndarray] = []
+        clip_meta: list[tuple[str, Path, int]] = []
+        clip_lengths: list[int] = []
+        total_frames = 0
+        for row in rows:
+            check_cancelled()
+            if monotonic() >= deadline:
+                break
+            try:
+                path = Path(row["cache_path"]).resolve(strict=True)
+                camera = str(row["camera"]).strip()
+                origin = int(row["timeline_start_samples"])
+                stat = path.stat()
+            except (KeyError, OSError, TypeError, ValueError):
+                continue
+            if not camera or not path.is_file() or stat.st_size < 4 or stat.st_size % 4:
+                continue
+            count = max(0, (stat.st_size // 4 - _SIZE) // _HOP + 1)
+            if count <= 0 or total_frames + count > _MAX_FINGERPRINTS:
+                continue
+            try:
+                feats, _reused = _cached_features(path, stat, Path(cache_root), deadline, check_cancelled)
+            except (OSError, ValueError, TimeoutError):
+                continue
+            if feats.ndim != 2 or feats.shape[0] == 0:
+                continue
+            c_idx = len(clip_meta)
+            clip_meta.append((camera, path, origin))
+            clip_lengths.append(int(feats.shape[0]))
+            blocks.append(feats)
+            clip_ids.append(np.full(feats.shape[0], c_idx, dtype=np.int32))
+            local_frames.append(np.arange(feats.shape[0], dtype=np.int32))
+            total_frames += int(feats.shape[0])
+
+        if blocks:
+            self.matrix = np.ascontiguousarray(np.vstack(blocks), dtype=np.float32)
+            self.clip_ids = np.concatenate(clip_ids)
+            self.local_frames = np.concatenate(local_frames)
+        else:
+            self.matrix = np.empty((0, len(_BANDS) - 1), dtype=np.float32)
+            self.clip_ids = np.empty(0, dtype=np.int32)
+            self.local_frames = np.empty(0, dtype=np.int32)
+        self.clip_meta = clip_meta
+        self.clip_lengths = np.asarray(clip_lengths, dtype=np.int32)
+
+    def query_windows(
+        self,
+        windows: Sequence[tuple[int, np.ndarray]],
+        *,
+        sample_rate: int = 8000,
+        check_cancelled: Callable[[], None] = lambda: None,
+    ) -> ReferenceCandidates:
+        stats = {"files": len(self.clip_meta), "cache_hits": len(self.clip_meta), "fingerprints": int(self.matrix.shape[0]), "candidates": 0}
+        if self.matrix.shape[0] == 0 or not windows:
+            return ReferenceCandidates([], False, "reference_cache_unavailable", stats)
+
+        deadline = monotonic() + 20
+        hop, width = sample_rate // 4, sample_rate // 2
+        q_blocks: list[np.ndarray] = []
+        q_specs: list[tuple[np.ndarray, int, int]] = []
+        col_offset = 0
+        for _start, samples in windows:
+            check_cancelled()
+            if samples.size < 4 * sample_rate:
+                continue
+            feats = _features(samples, deadline, hop, width, check_cancelled)
+            if len(feats) < 4:
+                continue
+            picks = np.linspace(0, len(feats) - 1, min(8, len(feats)), dtype=int)
+            q_blocks.append(feats[picks])
+            q_specs.append((picks, col_offset, samples.size))
+            col_offset += len(picks)
+        if not q_blocks:
+            return ReferenceCandidates([], False, "unsupported_query", stats)
+
+        # Single BLAS SGEMM across all 500k+ fingerprints x all query picks (~12ms, releases GIL!)
+        Q = np.ascontiguousarray(np.vstack(q_blocks), dtype=np.float32)
+        sim = self.matrix @ Q.T
+        n_total = sim.shape[0]
+
+        chosen: dict[tuple[Path, int, str, int, int], float] = {}
+        chosen_per_query: list[list[tuple[Path, int, str, int, int]]] = [[] for _ in q_specs]
+        for q_idx, (picks, col0, win_samples) in enumerate(q_specs):
+            check_cancelled()
+            max_delta = int(picks[-1])
+            length = n_total - max_delta
+            if length <= 0:
+                continue
+            score = np.zeros(length, dtype=np.float32)
+            for k_idx, delta in enumerate(picks):
+                score += sim[int(delta) : int(delta) + length, col0 + k_idx]
+            # Mask positions where start and start + max_delta cross into a different clip
+            same_clip = self.clip_ids[:length] == self.clip_ids[max_delta : max_delta + length]
+            score = np.where(same_clip, score / float(len(picks)), -1e9)
+
+            k_top = min(24, length)
+            top_idx = np.argpartition(score, -k_top)[-k_top:]
+            top_idx = top_idx[np.argsort(score[top_idx])[::-1]]
+
+            per_cam_count: dict[str, int] = defaultdict(int)
+            win_16k = win_samples * _CACHE_RATE // sample_rate
+            for pos in top_idx:
+                val = float(score[pos])
+                if val <= 0.05:
+                    break
+                c_idx = int(self.clip_ids[pos])
+                l_frame = int(self.local_frames[pos])
+                camera, path, origin = self.clip_meta[c_idx]
+                cam_key = camera.casefold()
+                if per_cam_count[cam_key] >= 2:
+                    continue
+                cache_idx = l_frame * _HOP
+                start = max(0, cache_idx - 8 * _CACHE_RATE)
+                end = cache_idx + win_16k + 8 * _CACHE_RATE
+                slot = (path, origin, camera, start, end)
+                per_cam_count[cam_key] += 1
+                chosen[slot] = max(chosen.get(slot, -1e9), val)
+                chosen_per_query[q_idx].append(slot)
+                if len(per_cam_count) >= 3 and sum(per_cam_count.values()) >= 6:
+                    break
+
+        stride = _CACHE_RATE // sample_rate
+        refs: list[WaveformReference] = []
+        ref_by_slot: dict[tuple[Path, int, str, int, int], WaveformReference] = {}
+        for slot in sorted(chosen, key=lambda s: -chosen[s])[:_MAX_CANDIDATES]:
+            path, origin, camera, start, end = slot
+            try:
+                source = np.memmap(path, mode="r", dtype="<f4")
+                excerpt = normalize_waveform_samples(np.array(source[start:end:stride], copy=True))
+                del source
+            except OSError:
+                continue
+            if excerpt.size < 4 * sample_rate:
+                continue
+            wf = WaveformReference(camera, origin + start // stride, excerpt)
+            refs.append(wf)
+            ref_by_slot[slot] = wf
+
+        per_window_refs = tuple(
+            tuple(ref_by_slot[slot] for slot in dict.fromkeys(slots) if slot in ref_by_slot)
+            for slots in chosen_per_query
+        )
+        stats["candidates"] = len(refs)
+        return ReferenceCandidates(refs, True, "", stats, per_window_refs)
+

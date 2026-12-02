@@ -68,7 +68,18 @@ def test_face_runtime_remains_pinned_without_unrelated_speaker_packages(monkeypa
 
     assert processes
     assert "opencv-python==4.14.0.94" in processes[0].command
+    assert any(value.startswith("onnxruntime==") for value in processes[0].command)
     assert not any("sherpa" in value for value in processes[0].command)
+
+
+def test_face_dependency_status_requires_onnxruntime(monkeypatch) -> None:
+    monkeypatch.setattr(runtime_v3, "_importable", lambda name, attributes=(): name in {"numpy", "cv2"})
+    monkeypatch.setattr(runtime_v3, "_pip_available", lambda: True)
+    status = runtime_v3.IdentityRuntime.dependency_status("face")
+    assert status["available"] is False
+    assert status["installable"] is True
+    assert status["modules"]["cv2"] is True
+    assert status["modules"]["onnxruntime"] is False
 
 
 def test_cancellable_runtime_install_terminates_pip(monkeypatch, tmp_path) -> None:

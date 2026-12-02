@@ -13,7 +13,7 @@ from ..device_tasks import get_device_task_manager
 from ..media_identity import DeviceMediaStore, device_state_dir
 from ..multicam_sync_engine import _run
 from ..resource_scheduler import GLOBAL_RESOURCE_SCHEDULER, ResourceCancelled
-from ..sync_timeline_runtime import _latest_sync_task, _load_manual_offsets, _read_json, _safe_task
+from ..sync_timeline_runtime import _load_manual_offsets, _read_json, _resolve_effective_sync_task, _safe_task, _media_index_ready
 from ..workspace import WorkspaceConfig, WorkspaceRegistry
 from .resolve_plan import build_resolve_plan
 
@@ -56,13 +56,19 @@ def _read_request(request_id: str) -> dict[str, Any]:
 
 
 def submit_resolve_delivery(workspace: WorkspaceConfig, project_id: str, tasks: list[dict[str, Any]]) -> dict[str, Any]:
-    sync = _latest_sync_task(tasks)
+    workspace_project_config = WorkspaceRegistry(workspace).project_config(project_id)
+    report = _read_json(workspace_project_config.output_dir / "sync" / "sync_report.json")
+    sync, _latest_attempt = _resolve_effective_sync_task(
+        list(tasks),
+        report,
+        workspace_project_config.output_dir / "sync" / "synchronized.fcpxml",
+        _media_index_ready(workspace_project_config),
+    )
     if not sync or sync.get("status") != "completed":
         raise ValueError("请先完成该项目的多机位同步")
     sync_task_id = str(sync["task_id"])
-    offsets = _load_manual_offsets(workspace_project_config := WorkspaceRegistry(workspace).project_config(project_id), sync_task_id)
+    offsets = _load_manual_offsets(workspace_project_config, sync_task_id)
     offset_revision = int(offsets.get("revision", 0) or 0)
-    report = _read_json(workspace_project_config.output_dir / "sync" / "sync_report.json")
     alignment = report.get("recording_alignment") if isinstance(report.get("recording_alignment"), dict) else {}
     rec_rev = int(alignment.get("revision", 0) or 0) if alignment.get("status") == "confirmed" and alignment.get("sync_task_id") == sync_task_id else 0
     scope = _scope(workspace.workspace_id, project_id)
@@ -196,6 +202,18 @@ def run_task(manager: Any, task_id: str, task: dict[str, Any]) -> None:
                     raise ValueError("Resolve 交付回执未证明原片同步母版，请重新生成")
                 (destination.parent / "原片依赖与转换说明.json").write_text(
                     json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+                sync_report = _read_json(config.output_dir / "sync" / "sync_report.json")
+                if isinstance(sync_report, dict):
+                    from .sync_audio_delivery import write_recording_audit_csv
+
+                    rate_pair = plan.get("rate") or [25, 1]
+                    fps_val = float(rate_pair[0]) / float(rate_pair[1]) if len(rate_pair) == 2 and rate_pair[1] else None
+                    write_recording_audit_csv(
+                        destination.parent,
+                        alignment=sync_report.get("recording_alignment") if isinstance(sync_report.get("recording_alignment"), dict) else None,
+                        inventory=sync_report.get("recording_inventory") if isinstance(sync_report.get("recording_inventory"), dict) else None,
+                        fps=fps_val,
+                    )
                 staging.replace(destination)
             manager._update(task_id, status="completed", stage="completed", result=result, message="原片同步母版已生成；需在 Resolve 手动转换多机位")
     except ResourceCancelled:

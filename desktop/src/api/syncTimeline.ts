@@ -60,6 +60,7 @@ export type SyncTriageBucket = "locked" | "needs_review" | "unmatched" | "exclud
 export interface SyncRecordingPlacement {
   media_id: string;
   name: string;
+  track?: string;
   at: number;
   source: number;
   frames: number;
@@ -99,6 +100,18 @@ export interface SyncVideoAnomalyItem {
   timeline_start: number;
   delta_frames?: number;
   reason_label: string;
+}
+
+export interface SyncSpotCheck {
+  id: string;
+  kind: "day_first" | "gap_resume" | "low_confidence_wav" | string;
+  label: string;
+  detail: string;
+  timeline_start: number;
+  master_tc: string;
+  track_id: string;
+  clip_id?: string;
+  media_id?: string;
 }
 
 export interface SyncAnomalies {
@@ -194,6 +207,7 @@ export interface MulticamSyncTimeline {
   ready: boolean;
   message: string;
   task: MulticamSyncTaskSummary | null;
+  latest_attempt?: MulticamSyncTaskSummary | null;
   tracks: MulticamSyncTrack[];
   cameras: string[];
   recordings?: {
@@ -216,6 +230,7 @@ export interface MulticamSyncTimeline {
   /** Half-open master frame intervals with no video on any camera. */
   review_gaps?: MulticamSyncGap[];
   anomalies?: SyncAnomalies;
+  spot_checks?: SyncSpotCheck[];
   offset_revision?: number;
   offset_history?: SyncManualOffsetEntry[];
   stale_offset_revision?: number;
@@ -224,16 +239,42 @@ export interface MulticamSyncTimeline {
 
 export function syncRecordingStatusLabel(timeline: Pick<MulticamSyncTimeline, "recordings" | "recording_summary">): { label: string; state: string } {
   const summary = timeline.recording_summary;
+  const placements = timeline.recordings?.placements ?? [];
+  const placedFiles = new Set(placements.map((item) => item.media_id).filter(Boolean)).size;
+  const triage = timeline.recordings?.triage_summary;
+  const actionableUnmatched = (triage?.unmatched ?? 0) + (triage?.needs_review ?? 0);
+  const excludedCount = triage?.excluded ?? 0;
+
   if (!summary) {
-    const count = timeline.recordings?.placements.length ?? 0;
-    return { label: count ? `${count} 段已上轨` : "同步后统计", state: count ? "confirmed" : "unknown" };
+    const count = placements.length;
+    return { label: count ? `${placedFiles || count} 条已上轨（${count.toLocaleString()} 段）` : "同步后统计", state: count ? "confirmed" : "unknown" };
   }
   switch (summary.status) {
-    case "confirmed": return { label: `${summary.placed_count} 段已对齐`, state: "confirmed" };
-    case "partial": return { label: `${summary.placed_count}/${summary.candidate_count} 段已对齐`, state: "partial" };
-    case "unconfirmed": return { label: `${summary.candidate_count} 条录音待对齐`, state: "unconfirmed" };
-    case "no_candidates": return { label: "未发现独立录音", state: "empty" };
-    case "not_scanned": return { label: "未纳入本次同步", state: "not-scanned" };
+    case "confirmed":
+      return {
+        label: placedFiles > 0
+          ? `${placedFiles} 条已上轨（${summary.placed_count.toLocaleString()} 段）`
+          : `${summary.placed_count.toLocaleString()} 段已对齐`,
+        state: "confirmed",
+      };
+    case "partial":
+      if (placedFiles > 0 && triage && actionableUnmatched === 0) {
+        return {
+          label: excludedCount > 0
+            ? `${placedFiles} 条有效录音已上轨（${summary.placed_count.toLocaleString()} 段 · ${excludedCount} 条空/无画面已跳过）`
+            : `${placedFiles} 条有效录音已上轨（${summary.placed_count.toLocaleString()} 段）`,
+          state: "confirmed",
+        };
+      }
+      return {
+        label: placedFiles > 0
+          ? `${placedFiles}/${summary.candidate_count} 条已上轨（${summary.placed_count.toLocaleString()} 段）`
+          : `${summary.placed_count}/${summary.candidate_count} 段已对齐`,
+        state: "partial",
+      };
+    case "unconfirmed": return { label: `${summary.candidate_count} 条待同步`, state: "unconfirmed" };
+    case "no_candidates": return { label: "仅机内音频", state: "empty" };
+    case "not_scanned": return { label: "待同步", state: "not-scanned" };
     default: return { label: "状态待确认", state: "unknown" };
   }
 }
@@ -296,6 +337,7 @@ export interface SyncDeliveryArtifacts {
   sync_task_id?: string;
   offset_revision?: number;
   recording_alignment_revision?: number;
+  recording_audit_csv_path?: string;
   delivery_state?: "current" | "stale" | string;
   stale_reasons?: string[];
   rebuild_task?: MulticamSyncTaskSummary | null;

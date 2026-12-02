@@ -29,11 +29,13 @@ function writeOperatorGuided(): void {
   }
 }
 
+const TEST_OPERATOR_RESIDUE = /^(?:codex\b.*smoke|codex\s+packaged|playwright|vitest)/i;
+
 export function readCurrentOperator(): string {
   try {
     for (const key of OPERATOR_KEYS) {
       const value = globalThis.localStorage?.getItem(key)?.trim();
-      if (value) return value;
+      if (value && !TEST_OPERATOR_RESIDUE.test(value)) return value;
     }
   } catch {
     // Device-local convenience must not block the production app.

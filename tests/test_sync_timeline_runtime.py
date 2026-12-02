@@ -77,6 +77,46 @@ def test_cancelled_latest_attempt_does_not_unlock_from_stale_artifact(tmp_path: 
     assert payload["tracks"] == []
 
 
+def test_version_proven_published_master_survives_cancelled_resync_and_interrupted_align(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    _write_sync_artifacts(project)
+    report_path = project.config.output_dir / "sync" / "sync_report.json"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    report["sync_task_id"] = "published-v1"
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+
+    # 1) Interrupted audio-only align_recordings must never invalidate the published video master.
+    align_interrupted = {
+        **_task("interrupted", created_at="2026-01-01T01:00:00+00:00", task_id="align-int"),
+        "type": "align_recordings",
+    }
+    res_align = build_sync_timeline(
+        project,
+        [
+            _task("completed", created_at="2026-01-01T00:00:00+00:00", task_id="published-v1"),
+            align_interrupted,
+        ],
+    )
+    assert res_align["ready"] is True
+    assert res_align["phase"] == "completed"
+    assert res_align["task"]["task_id"] == "published-v1"
+    assert res_align["latest_attempt"]["task_id"] == "align-int"
+
+    # 2) Cancelled shadow-staged multicam_sync leaves published-v1 untouched and fully playable.
+    res_cancel = build_sync_timeline(
+        project,
+        [
+            _task("completed", created_at="2026-01-01T00:00:00+00:00", task_id="published-v1"),
+            _task("cancelled", created_at="2026-01-01T02:00:00+00:00", task_id="resync-cancelled"),
+        ],
+    )
+    assert res_cancel["ready"] is True
+    assert res_cancel["phase"] == "completed"
+    assert res_cancel["task"]["task_id"] == "published-v1"
+    assert res_cancel["latest_attempt"]["task_id"] == "resync-cancelled"
+    assert len(res_cancel["tracks"]) == 2
+
+
 
 def test_running_sync_exposes_worker_activity_and_stage_progress(tmp_path: Path) -> None:
     project = _project(tmp_path)
@@ -455,6 +495,27 @@ def test_resolve_plan_uses_verified_media_and_splits_recording_at_common_gap(tmp
     with pytest.raises(ValueError, match="独立录音交付不完整"):
         report_path.write_text(json.dumps(report), encoding="utf-8")
         build_resolve_plan(project, [task], store, lambda: False)
+    # When unplaced WAVs are explicitly accounted for in alignment evidence (e.g. empty/outside-camera),
+    # Resolve delivery succeeds with an honest partial-coverage diagnostic instead of blocking export.
+    report["recording_alignment"]["evidence"] = [
+        {"media_id": "M_unplaced", "status": "unresolved", "reason": "outside_active_camera_coverage"}
+    ]
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    partial_plan = build_resolve_plan(project, [task], store, lambda: False)
+    assert partial_plan["recordings"]
+    assert any(d["code"] == "original_recordings_partial_coverage" for d in partial_plan["diagnostics"])
+    # Multi-segment WAV with manual offset delta must shift each segment individually (never collapse them onto one frame).
+    report["recording_alignment"]["placements"] = [
+        {"track": "TX01", "name": inputs[2].name, "media_id": ids[2], "at": 10, "frames": 30, "source": 0, "source_kind": "original", "timing_basis": "original_unretimed", "source_rate_ratio": [1, 1]},
+        {"track": "TX01", "name": inputs[2].name, "media_id": ids[2], "at": 50, "frames": 30, "source": 40, "source_kind": "original", "timing_basis": "original_unretimed", "source_rate_ratio": [1, 1]},
+    ]
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    multi_plan = build_resolve_plan(project, [task], store, lambda: False)
+    assert [(row["at"], row["frames"], row["source"]) for row in multi_plan["recordings"]] == [(10, 30, 0), (50, 30, 40)]
+    report["recording_alignment"]["placements"] = [
+        {"track": "同期声", "name": inputs[2].name, "media_id": ids[2], "at": 50, "frames": 250, "source": 15, "source_kind": "original", "timing_basis": "original_unretimed", "source_rate_ratio": [1, 1]},
+    ]
+    report["recording_alignment"].pop("evidence", None)
     report.pop("recording_inventory")
     report_path.write_text(json.dumps(report), encoding="utf-8")
     # No dependency on another workstation's old absolute root. Stable media IDs

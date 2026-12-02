@@ -25,9 +25,12 @@ export interface SemanticSearchPayload {
   results: SemanticSearchResult[];
   summary: {
     returned?: number;
+    matched_takes?: number;
     documents?: number;
     vectors?: number;
     sources?: Record<string, number>;
+    speech_groups?: number;
+    total_groups?: number;
     fts?: boolean;
     vector_available?: boolean;
     [key: string]: unknown;

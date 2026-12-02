@@ -509,9 +509,10 @@ def is_blurry_observation_meta(metadata: dict[str, Any], *, use_crop_cache: bool
 
 
 def identity_quality_flags(observations_meta: list[dict[str, Any]]) -> dict[str, Any]:
-    """Aggregate frontal_score, quality_norm, resolution, monochrome, and blur flags across observations."""
+    """Aggregate frontal_score, quality_norm, resolution, monochrome, static-prop, and blur flags across observations."""
     frontal_scores: list[float] = []
     quality_norms: list[float] = []
+    chroma_means: list[float] = []
     face_sizes: list[float] = []
     mono_measured = 0
     mono_true = 0
@@ -534,6 +535,10 @@ def identity_quality_flags(observations_meta: list[dict[str, Any]]) -> dict[str,
         raw_qnorm = meta.get("quality_norm")
         if isinstance(raw_qnorm, (int, float)):
             quality_norms.append(float(raw_qnorm))
+
+        raw_chroma = meta.get("chroma_mean")
+        if isinstance(raw_chroma, (int, float)):
+            chroma_means.append(float(raw_chroma))
 
         bbox = meta.get("bbox")
         if isinstance(bbox, (list, tuple)) and len(bbox) >= 4:
@@ -573,12 +578,25 @@ def identity_quality_flags(observations_meta: list[dict[str, Any]]) -> dict[str,
     best_frontal = round(max(frontal_scores), 3) if frontal_scores else None
     best_qnorm = round(max(quality_norms), 2) if quality_norms else None
     best_size = round(max(face_sizes), 1) if face_sizes else None
+    median_qnorm = sorted(quality_norms)[len(quality_norms) // 2] if quality_norms else None
+    median_chroma = sorted(chroma_means)[len(chroma_means) // 2] if chroma_means else None
+    # Printed illustrations, posters, and wall paintings produce out-of-distribution
+    # hyper-large ArcFace norms (>= 26.5 vs real camera actors 15-24.5) and high ink chroma.
+    is_static_prop = bool(
+        len(quality_norms) >= 3
+        and median_qnorm is not None
+        and (
+            median_qnorm >= 26.5
+            or (median_qnorm >= 25.5 and median_chroma is not None and median_chroma >= 9.0)
+        )
+    )
     return {
         "frontal_score": best_frontal,
         "quality_norm": best_qnorm,
         "best_face_size": best_size,
         "is_low_res": bool(best_size is not None and best_size < 36.0),
         "is_monochrome": bool(mono_measured >= 1 and (mono_true / mono_measured) >= 0.6),
+        "is_static_prop": is_static_prop,
         "is_blurry": bool(
             blur_measured >= 1
             and (

@@ -200,6 +200,88 @@
 .sync-task-step-status { text-align: end; }
 .sync-task-stages li[data-state="current"] .sync-task-step-status { color: var(--mo-text-primary); font-weight: 640; }
 
+.sync-post-enrichment {
+  display: grid;
+  gap: 12px;
+  margin-block-start: 14px;
+  padding: 14px 16px;
+  border: 1px solid var(--mo-border-subtle);
+  border-radius: var(--mo-radius-pane);
+  background: var(--mo-surface-pane);
+  box-shadow: var(--mo-shadow-panel);
+}
+.sync-post-enrichment-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+}
+.sync-post-enrichment-head h2 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--mo-text-primary);
+}
+.sync-post-enrichment-head p {
+  margin: 3px 0 0;
+  font-size: 11.5px;
+  color: var(--mo-text-muted);
+}
+.sync-post-enrichment-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.sync-post-enrichment-options {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.sync-post-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 10px 12px;
+  border: 1px solid var(--mo-border-subtle);
+  border-radius: var(--mo-radius-control);
+  background: var(--mo-surface-raised);
+  cursor: pointer;
+}
+.sync-post-option:hover {
+  border-color: var(--mo-border-default);
+}
+.sync-post-option input[type="checkbox"] {
+  margin-top: 2px;
+  flex: 0 0 auto;
+}
+.sync-post-option > span {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+.sync-post-option strong {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--mo-text-primary);
+}
+.sync-post-option small {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--mo-text-muted);
+}
+.sync-post-enrichment-status {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--mo-text-secondary);
+}
+@media (max-width: 720px) {
+  .sync-post-enrichment-options {
+    grid-template-columns: 1fr;
+  }
+}
+
 .multicam-sync-live {
   margin-block-start: 14px;
   padding: 14px 16px;
@@ -269,35 +351,6 @@
   border-inline-start: 1px solid var(--mo-border-subtle);
   color: var(--mo-text-primary);
 }
-.sync-master-heading .sync-recording-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-height: 26px;
-  padding-inline-start: 10px;
-  border: 1px solid transparent;
-  border-inline-start: 1px solid var(--mo-border-subtle);
-  border-radius: var(--mo-radius-pill, 999px);
-  color: var(--mo-text-secondary);
-  background: transparent;
-  font: inherit;
-  font-size: 12px;
-  text-align: left;
-}
-.sync-master-heading button.sync-recording-status {
-  padding: 3px 9px;
-  cursor: pointer;
-}
-.sync-master-heading button.sync-recording-status:hover,
-.sync-master-heading button.sync-recording-status[aria-expanded="true"] {
-  border-color: var(--mo-border-default);
-  background: var(--mo-surface-selected);
-  color: var(--mo-text-primary);
-}
-.sync-master-heading .sync-recording-status[data-state="confirmed"] { color: var(--mo-success); }
-.sync-master-heading .sync-recording-status[data-state="partial"],
-.sync-master-heading .sync-recording-status[data-state="unconfirmed"] { color: var(--mo-warning); }
-.sync-master-heading .sync-recording-status[data-state="not-scanned"] { color: var(--mo-danger); }
 .multicam-sync-inspection-meta { flex-wrap: wrap; gap: 6px; }
 .multicam-sync-inspection-meta > button, .sync-monitor-pair > select {
   display: inline-flex;
@@ -311,6 +364,7 @@
 }
 .multicam-sync-inspection-meta > .sync-gap-toggle[aria-pressed="true"],
 .multicam-sync-inspection-meta > .sync-active-only-toggle[aria-pressed="true"],
+.multicam-sync-inspection-meta > .sync-audio-inspector-toggle[aria-pressed="true"],
 .multicam-sync-inspection-meta > .sync-inspector-toggle[aria-expanded="true"] {
   background: var(--mo-surface-selected);
   color: var(--mo-text-primary);
@@ -417,74 +471,6 @@
   outline: 2px solid var(--mo-accent);
   outline-offset: 2px;
 }
-.sync-more-menu {
-  position: relative;
-  flex: none;
-  color: var(--mo-text-primary);
-  font-size: 12px;
-}
-.sync-more-menu > summary {
-  display: inline-grid;
-  min-width: 30px;
-  min-height: 30px;
-  place-items: center;
-  padding: 0 8px;
-  border: 1px solid var(--mo-border-subtle);
-  border-radius: var(--sync-monitor-control);
-  color: var(--mo-text-secondary);
-  background: var(--mo-surface-control);
-  cursor: pointer;
-  font-size: 18px;
-  line-height: 1;
-  list-style: none;
-}
-.sync-more-menu > summary::-webkit-details-marker { display: none; }
-.sync-more-menu > summary:hover,
-.sync-more-menu[open] > summary { color: var(--mo-text-primary); background: var(--mo-surface-hover); }
-.sync-more-menu > summary:focus-visible {
-  outline: 2px solid var(--mo-accent);
-  outline-offset: 2px;
-}
-.sync-more-menu-popover {
-  position: absolute;
-  z-index: 20;
-  top: calc(100% + 5px);
-  right: 0;
-  display: grid;
-  min-width: 176px;
-  gap: 2px;
-  padding: 4px;
-  border: 1px solid var(--mo-border-default);
-  border-radius: 8px;
-  background: var(--mo-surface-elevated, var(--mo-surface-raised));
-  box-shadow: var(--mo-shadow-popover, 0 8px 24px rgba(0, 0, 0, .22));
-  font-size: 12px;
-}
-.sync-more-menu:not([open]) > .sync-more-menu-popover { display: none; }
-.sync-more-menu-popover > button,
-html[data-mirrororder-theme] .sync-more-menu-popover > button {
-  justify-content: flex-start;
-  width: 100%;
-  min-height: 30px;
-  padding: 6px 8px;
-  border: 1px solid transparent;
-  border-radius: var(--mo-radius-control);
-  color: var(--mo-text-secondary);
-  background: transparent;
-  box-shadow: none;
-  font-size: 11px;
-  text-align: left;
-}
-.sync-more-menu-popover > button:hover,
-html[data-mirrororder-theme] .sync-more-menu-popover > button:hover {
-  border-color: transparent;
-  color: var(--mo-text-primary);
-  background: var(--mo-surface-hover);
-}
-.sync-more-menu-popover > button:focus-visible {
-  outline: 2px solid var(--mo-accent);
-  outline-offset: -2px;
-}
 .sync-inspection-desk {
   display: grid;
   flex: 1 1 auto;
@@ -492,19 +478,20 @@ html[data-mirrororder-theme] .sync-more-menu-popover > button:hover {
   min-width: 0;
   min-height: 0;
 }
-.sync-inspection-desk[data-inspector] { grid-template-columns: minmax(0, 1fr) 7px var(--sync-inspector-width); }
+.sync-inspection-desk[data-inspector] { grid-template-columns: minmax(0, 1fr) 6px var(--sync-inspector-width); }
 .sync-inspection-grip {
   position: relative;
   cursor: col-resize;
   touch-action: none;
-  background: var(--mo-surface-sidebar);
+  background: var(--mo-surface-app);
 }
 .sync-inspection-grip::after {
   position: absolute;
-  inset: calc(50% - 13px) 2px auto;
-  height: 26px;
-  border-radius: 2px;
-  background: var(--mo-text-muted);
+  inset: calc(50% - 14px) 2px auto;
+  height: 28px;
+  border-radius: 999px;
+  background: var(--mo-border-default);
+  transition: background-color 140ms var(--mo-ease);
   content: "";
 }
 .sync-inspection-grip:hover::after,
@@ -514,8 +501,8 @@ html[data-mirrororder-theme] .sync-more-menu-popover > button:hover {
   min-width: 0;
   min-height: 0;
   overflow: auto;
-  border-inline-start: 1px solid var(--mo-border-default);
-  background: var(--mo-surface-raised);
+  border-inline-start: 1px solid var(--mo-border-subtle);
+  background: var(--mo-surface-pane);
   color: var(--mo-text-primary);
 }
 .sync-inspection-sidebar > header {
@@ -528,11 +515,11 @@ html[data-mirrororder-theme] .sync-more-menu-popover > button:hover {
   gap: 8px;
   padding: 10px 14px;
   border-bottom: 1px solid var(--mo-border-subtle);
-  background: var(--mo-surface-raised);
+  background: var(--mo-surface-pane);
 }
-.sync-inspection-sidebar > header h3 { margin: 0; font-size: 15px; }
-.sync-inspection-sidebar > header button { font-size: 12px; }
-.multicam-sync-details { padding: 10px 14px; font-size: 13px; line-height: 1.5; }
+.sync-inspection-sidebar > header h3 { margin: 0; font-size: 13.5px; font-weight: 600; letter-spacing: -.01em; }
+.sync-inspection-sidebar > header button { font-size: 11.5px; min-height: 26px; padding: 2px 9px; }
+.multicam-sync-details { padding: 12px 14px; font-size: 12.5px; line-height: 1.5; }
 .multicam-sync-details dl {
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr);
@@ -571,17 +558,17 @@ html[data-mirrororder-theme] .sync-more-menu-popover > button:hover {
 }
 .sync-master-info button { font-size: 12px; }
 
-.multicam-sync-inspection-canvas { display: grid; grid-template-rows: var(--sync-preview-height, 300px) 8px minmax(0, 1fr); min-width: 0; min-height: 0; overflow: hidden; }
+.multicam-sync-inspection-canvas { display: grid; grid-template-rows: var(--sync-preview-height, 300px) 6px minmax(0, 1fr); min-width: 0; min-height: 0; overflow: hidden; }
 .multicam-sync-monitor,
 .sync-monitor-pane {
   color-scheme: only dark;
-  color: #edf0f5;
+  color: #f0f1f6;
   position: relative;
   display: grid;
   grid-template-rows: minmax(0, 1fr);
   min-width: 0;
   min-height: 0;
-  background: var(--mo-monitor-backdrop, #07080a);
+  background: var(--mo-monitor-backdrop, #0b0d13);
 }
 .multicam-sync-viewers {
   display: grid;
@@ -589,8 +576,8 @@ html[data-mirrororder-theme] .sync-more-menu-popover > button:hover {
   grid-auto-rows: minmax(0, 1fr);
   min-width: 0;
   min-height: 0;
-  gap: 4px;
-  padding: 5px;
+  gap: 6px;
+  padding: 8px;
 }
 .sync-camera-cell {
   position: relative;
@@ -598,18 +585,18 @@ html[data-mirrororder-theme] .sync-more-menu-popover > button:hover {
   grid-template-rows: minmax(0, 1fr) 26px;
   min-width: 0;
   min-height: 0;
-  border-radius: 3px;
+  border-radius: var(--mo-radius-media, 6px);
   overflow: hidden;
-  border: 1px solid var(--mo-border-subtle);
-  border-top: 2px solid var(--camera-color);
-  background: var(--mo-monitor-matte, #0b0d10);
+  border: 1px solid rgba(226, 232, 248, .07);
+  background: var(--mo-monitor-matte, #0f1219);
+  transition: border-color 140ms var(--mo-ease), box-shadow 140ms var(--mo-ease), opacity 140ms var(--mo-ease);
 }
 .sync-camera-cell[data-listening] {
-  border-color: var(--camera-color);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--camera-color) 74%, transparent), 0 0 0 1px color-mix(in srgb, var(--camera-color) 58%, transparent), 0 8px 18px color-mix(in srgb, var(--camera-color) 15%, transparent);
+  border-color: color-mix(in srgb, var(--camera-color) 72%, rgba(255, 255, 255, .15));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--camera-color) 42%, transparent), 0 8px 22px rgba(4, 6, 14, .42);
 }
 .sync-camera-cell[data-empty]:not([data-listening]) {
-  opacity: 0.68;
+  opacity: 0.56;
 }
 .sync-camera-cell[hidden], .multicam-sync-video[hidden] { display: none; }
 .sync-camera-picture { position: relative; min-width: 0; min-height: 0; overflow: hidden; }
@@ -634,37 +621,37 @@ html[data-mirrororder-theme] .sync-more-menu-popover > button:hover {
   min-width: 0;
   min-height: 0;
   height: 100%;
-  padding: 0 8px;
+  padding: 0 9px;
   border: 0;
-  border-top: 1px solid rgba(255, 255, 255, .06);
+  border-top: 1px solid rgba(226, 232, 248, .05);
   border-radius: 0;
-  color: #edf0f5;
-  background: var(--mo-monitor-label, rgba(16, 19, 24, .92));
+  color: #edf0f6;
+  background: var(--mo-monitor-label, rgba(14, 17, 25, .88));
   font-size: 11px;
   text-align: left;
   white-space: nowrap;
-  transition: background-color 120ms ease;
+  transition: background-color 140ms var(--mo-ease);
 }
-.sync-camera-caption::before { content: ""; flex: none; width: 3px; height: 11px; border-radius: 1px; background: var(--camera-color); }
-.sync-camera-caption strong { flex: none; font-family: var(--mo-font-mono); }
-.sync-camera-caption span { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: #b6bfce; font-weight: 450; }
+.sync-camera-caption::before { content: ""; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--camera-color); opacity: .9; }
+.sync-camera-caption strong { flex: none; font-family: var(--mo-font-mono); font-weight: 600; }
+.sync-camera-caption span { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: #9ea4ba; font-weight: 450; }
 .sync-tally-pill {
   flex: none;
   margin-inline-start: auto;
-  padding: 1px 5px;
-  border-radius: 3px;
-  background: color-mix(in srgb, var(--camera-color) 26%, #111418);
-  color: #ffffff;
-  font: 700 10px/1.3 var(--mo-font-mono);
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--camera-color) 28%, rgba(16, 19, 28, .92));
+  color: #f4f6fc;
+  font: 650 9.5px/1.35 var(--mo-font-mono);
   font-style: normal;
   letter-spacing: .04em;
 }
 .sync-camera-caption::after { content: ""; position: absolute; inset: 0; }
-.sync-camera-cell[data-listening] .sync-camera-caption { box-shadow: inset 0 -2px var(--camera-color); }
-.sync-camera-cell:has(:focus-visible) { outline: 2px solid #fff; outline-offset: -2px; z-index: 1; }
-.sync-camera-cell:hover .sync-camera-caption:not(:disabled) { background: var(--mo-monitor-label-hover, #414141); }
-.sync-camera-cell .sync-camera-caption:disabled { opacity: 1; color: #a5abad; }
-.multicam-sync-angle-placeholder, .multicam-sync-preview-empty { display: grid; place-items: center; height: 100%; padding: 4px; color: #c0c4c7; text-align: center; font-size: 11px; line-height: 1.4; }
+.sync-camera-cell[data-listening] .sync-camera-caption { background: color-mix(in srgb, var(--camera-color) 11%, rgba(16, 19, 28, .94)); }
+.sync-camera-cell:has(:focus-visible) { outline: 2px solid var(--mo-accent); outline-offset: -2px; z-index: 1; }
+.sync-camera-cell:hover .sync-camera-caption:not(:disabled) { background: var(--mo-monitor-label-hover, rgba(24, 29, 42, .94)); }
+.sync-camera-cell .sync-camera-caption:disabled { opacity: 1; color: #74798f; }
+.multicam-sync-angle-placeholder, .multicam-sync-preview-empty { display: grid; place-items: center; height: 100%; padding: 4px; color: #8c92a8; text-align: center; font-size: 11px; line-height: 1.4; }
 .multicam-sync-monitor > .multicam-sync-error {
   position: absolute;
   z-index: 2;
@@ -680,21 +667,25 @@ html[data-mirrororder-theme] .sync-more-menu-popover > button:hover {
   cursor: row-resize;
   touch-action: none;
   user-select: none;
-  background: var(--mo-surface-raised, #151b20);
-  border-top: 1px solid var(--mo-border-subtle, #202830);
-  border-bottom: 1px solid var(--mo-border-subtle, #202830);
+  background: var(--mo-surface-app);
+  border-top: 1px solid var(--mo-border-subtle);
+  border-bottom: 1px solid var(--mo-border-subtle);
+  transition: background-color 140ms var(--mo-ease);
 }
-.multicam-sync-divider > span { width: 36px; height: 2px; border-radius: 1px; background: var(--mo-text-secondary, #a6b1ba); }
+.multicam-sync-divider > span { width: 34px; height: 2px; border-radius: 999px; background: var(--mo-border-default); transition: background-color 140ms var(--mo-ease), width 140ms var(--mo-ease); }
+.multicam-sync-divider:hover > span,
+.multicam-sync-divider:focus-visible > span { width: 48px; background: var(--mo-accent); }
 .multicam-sync-divider:hover,
-.multicam-sync-divider:focus-visible { background: var(--mo-surface-selected, #182535); outline: 1px solid var(--mo-accent, #6fa7e8); outline-offset: -1px; }
-.multicam-sync-timeline-pane { display: grid; grid-template-rows: auto auto minmax(0, 1fr); min-width: 0; min-height: 0; overflow: hidden; }
+.multicam-sync-divider:focus-visible { background: var(--mo-surface-pane); outline: none; }
+.multicam-sync-timeline-pane { display: grid; grid-template-rows: auto auto minmax(0, 1fr); min-width: 0; min-height: 0; overflow: hidden; background: var(--mo-surface-app); }
 .multicam-sync-controls {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 4px 16px;
-  padding: 6px 12px;
+  gap: 4px 14px;
+  padding: 6px 14px;
   color: var(--mo-text-primary);
+  background: var(--mo-surface-pane);
 }
 .multicam-sync-time-controls, .sync-timecode-locator, .sync-zoom-controls { display: flex; align-items: center; flex: none; gap: 3px; }
 .sync-zoom-controls { margin-inline-start: auto; }
@@ -702,8 +693,8 @@ html[data-mirrororder-theme] .sync-more-menu-popover > button:hover {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-height: 30px;
-  padding: 3px 7px;
+  min-height: 28px;
+  padding: 3px 8px;
   border: 1px solid transparent;
   border-radius: var(--mo-radius-control);
   color: var(--mo-text-secondary);
@@ -712,85 +703,109 @@ html[data-mirrororder-theme] .sync-more-menu-popover > button:hover {
   white-space: nowrap;
 }
 .multicam-sync-controls button:hover:not(:disabled), .multicam-sync-controls select:hover { color: var(--mo-text-primary); background: var(--mo-surface-hover); }
-.multicam-sync-time-controls button { min-width: 30px; font-variant-numeric: tabular-nums; }
-.multicam-sync-controls button svg { width: 16px; height: 16px; fill: currentColor; }
-.multicam-sync-controls .sync-play { color: var(--mo-text-primary); background: var(--mo-surface-selected); }
+.multicam-sync-time-controls button { min-width: 28px; font-variant-numeric: tabular-nums; }
+.multicam-sync-controls button svg { width: 15px; height: 15px; fill: currentColor; }
+.multicam-sync-controls .sync-play { color: var(--mo-accent-strong); background: var(--mo-accent-soft); }
+.multicam-sync-controls .sync-play:hover:not(:disabled) { background: color-mix(in srgb, var(--mo-accent) 24%, transparent); }
 .sync-timecode-locator { position: relative; }
-.sync-timecode-locator input { width: 118px; min-height: 30px; padding: 4px 7px; border: 1px solid var(--mo-border-default); border-radius: var(--mo-radius-control); background: var(--mo-surface-control); color: var(--mo-text-primary); font: 600 14px var(--mo-font-mono, monospace); font-variant-numeric: tabular-nums; }
-.sync-timecode-locator input:focus-visible { outline: 2px solid var(--mo-accent); }
-.sync-timecode-locator [role="alert"] { position: absolute; z-index: 8; top: 100%; left: 0; width: max-content; max-width: 245px; padding: 7px; background: var(--mo-surface-pane); border: 1px solid var(--mo-warning); color: var(--mo-text-primary); font-size: 12px; }
-.sync-rate { margin-inline-start: 5px; font-size: 11px; color: var(--mo-text-secondary); }
-.multicam-sync-controls select { width: 74px; border-color: var(--mo-border-subtle); font-variant-numeric: tabular-nums; }
+.sync-timecode-locator input { width: 114px; min-height: 28px; padding: 3px 8px; border: 1px solid var(--mo-border-subtle); border-radius: var(--mo-radius-control); background: var(--mo-surface-inset); color: var(--mo-text-primary); font: 600 13px var(--mo-font-mono, monospace); font-variant-numeric: tabular-nums; }
+.sync-timecode-locator input:focus-visible { outline: 1px solid var(--mo-accent); }
+.sync-timecode-locator [role="alert"] { position: absolute; z-index: 8; top: 100%; left: 0; width: max-content; max-width: 245px; padding: 7px 10px; border-radius: var(--mo-radius-control); background: var(--mo-surface-elevated); border: 1px solid var(--mo-warning); color: var(--mo-text-primary); font-size: 12px; box-shadow: var(--mo-shadow-float); }
+.sync-rate { margin-inline-start: 5px; font-size: 11px; color: var(--mo-text-muted); }
+.multicam-sync-controls select { width: 76px; border-color: var(--mo-border-subtle); background-color: var(--mo-surface-inset); font-variant-numeric: tabular-nums; }
 .multicam-sync-overview {
   display: grid;
   grid-template-columns: 64px minmax(0, 1fr) auto;
   align-items: center;
   gap: 8px;
   min-height: 28px;
-  padding: 1px 12px 4px;
+  padding: 2px 14px 6px;
   border-bottom: 1px solid var(--mo-border-subtle);
-  color: var(--mo-text-secondary);
+  background: var(--mo-surface-pane);
+  color: var(--mo-text-muted);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
 }
-.multicam-sync-overview-map { display: block; width: 100%; height: 20px; background: var(--mo-surface-raised); }
+.multicam-sync-overview-map { display: block; width: 100%; height: 18px; border-radius: 4px; overflow: hidden; background: var(--mo-surface-inset); }
 .sync-overview-map input { position: absolute; inset: 0; width: 100%; height: 100%; padding: 0; margin: 0; opacity: 0; cursor: crosshair; }
-.sync-overview-map:focus-within { outline: 2px solid var(--mo-accent); }
-.multicam-sync-track-list { min-width: 0; min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
+.sync-overview-map:focus-within { outline: 1px solid var(--mo-accent); }
+.multicam-sync-track-list { min-width: 0; min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; background: var(--mo-surface-app); }
 .multicam-sync-ruler,
-.multicam-sync-track { display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 0; min-width: 0; padding: 0 12px; }
-.multicam-sync-ruler { position: sticky; top: 0; z-index: 5; height: 26px; align-items: center; background: var(--mo-surface-pane, #10151a); border-bottom: 1px solid var(--mo-border-subtle, #202830); color: var(--mo-text-secondary, #a6b1ba); font-size: 11px; font-variant-numeric: tabular-nums; }
+.multicam-sync-track { display: grid; grid-template-columns: 74px minmax(0, 1fr); gap: 0; min-width: 0; padding: 0 14px; }
+.multicam-sync-ruler { position: sticky; top: 0; z-index: 5; height: 26px; align-items: center; background: var(--mo-surface-app); border-bottom: 1px solid var(--mo-border-subtle); color: var(--mo-text-muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 .multicam-sync-ruler > div { position: relative; height: 26px; overflow: hidden; }
 .multicam-sync-ruler > div > span { position: absolute; transform: translateX(-50%); }
 
-.multicam-sync-track { align-items: center; height: 36px; border-bottom: 1px solid var(--mo-border-subtle, #202830); }
-.multicam-sync-track-label { display: flex; align-items: baseline; gap: 6px; min-width: 0; white-space: nowrap; }
-.multicam-sync-track-label strong { color: color-mix(in srgb, var(--camera-color, #81909d) 35%, var(--mo-text-primary, #e2e8ed)); font-size: 12px; }
-.multicam-sync-track-label span { color: var(--mo-text-secondary, #a6b1ba); font-size: 11px; }
-.multicam-sync-track-lane { position: relative; height: 32px; overflow: hidden; background: var(--mo-surface-app, #0b0f13); }
+.multicam-sync-track { align-items: center; height: 36px; border-bottom: 1px solid var(--mo-border-subtle); transition: background-color 120ms var(--mo-ease); }
+.multicam-sync-track.is-active-track { background: color-mix(in srgb, var(--camera-color, var(--mo-accent)) 6%, transparent); }
+.multicam-sync-track-label {
+  display: flex;
+  align-items: baseline;
+  justify-content: flex-start;
+  gap: 5px;
+  min-width: 0;
+  min-height: 28px;
+  padding: 2px 6px 2px 4px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  text-align: left;
+  white-space: nowrap;
+}
+.multicam-sync-track-label[role="button"] { cursor: pointer; }
+.multicam-sync-track-label[role="button"]:hover { background: var(--mo-surface-hover); }
+.multicam-sync-track-label[role="button"]:focus-visible { outline: 2px solid var(--mo-focus); outline-offset: -2px; }
+.sync-camera-cell:not([data-empty]) .sync-camera-picture { cursor: pointer; }
+.multicam-sync-track.is-active-track .multicam-sync-track-label {
+  background: color-mix(in srgb, var(--camera-color, var(--mo-accent)) 14%, transparent);
+}
+.multicam-sync-track-label strong { color: color-mix(in srgb, var(--camera-color, #8fa2f8) 42%, var(--mo-text-primary)); font-size: 12px; font-weight: 600; }
+.multicam-sync-track.is-active-track .multicam-sync-track-label strong { color: var(--mo-text-primary); }
+.multicam-sync-track-label span { color: var(--mo-text-muted); font-size: 10.5px; }
+.multicam-sync-track-lane { position: relative; height: 30px; border-radius: 4px; overflow: hidden; background: color-mix(in srgb, var(--mo-surface-inset) 65%, transparent); }
 
 .multicam-sync-clip {
   position: absolute;
-  top: 3px;
-  bottom: 3px;
+  top: 2px;
+  bottom: 2px;
   z-index: 1;
   display: block;
   min-width: 0;
   min-height: 0;
   padding: 0;
   overflow: hidden;
-  border: 1px solid color-mix(in srgb, var(--camera-color, #81909d) 60%, var(--mo-border-default, #29333d));
-  border-radius: 3px;
-  background: color-mix(in srgb, var(--camera-color, #81909d) 24%, var(--mo-surface-raised, #151b20));
+  border: 1px solid color-mix(in srgb, var(--camera-color, #8fa2f8) 44%, var(--mo-border-subtle));
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--camera-color, #8fa2f8) 18%, var(--mo-surface-raised));
   cursor: pointer;
   text-align: left;
   transition: none;
 }
-.multicam-sync-clip > span { display: block; padding: 5px 6px; overflow: hidden; color: var(--mo-text-primary, #e2e8ed); font-size: 11px; line-height: 1.4; text-overflow: ellipsis; white-space: nowrap; }
+.multicam-sync-clip > span { display: block; padding: 4px 6px; overflow: hidden; color: var(--mo-text-primary); font-size: 10.5px; line-height: 1.4; text-overflow: ellipsis; white-space: nowrap; }
 .multicam-sync-clip:hover,
 .multicam-sync-clip:focus-visible,
-.multicam-sync-clip.is-selected { outline: 1px solid var(--mo-text-primary, #e2e8ed); outline-offset: -1px; z-index: 2; }
-.multicam-sync-playhead-line { position: absolute; top: 0; bottom: 0; z-index: 3; pointer-events: none; border-left: 1.5px solid var(--mo-accent, #4a90f2); }
+.multicam-sync-clip.is-selected { outline: 1px solid var(--mo-text-primary); outline-offset: -1px; z-index: 2; }
+.multicam-sync-playhead-line { position: absolute; top: 0; bottom: 0; z-index: 3; pointer-events: none; border-left: 1.5px solid var(--mo-accent); }
 .multicam-sync-track.is-wav-track {
-  height: 44px;
-  background: color-mix(in srgb, var(--mo-wav-track, #7ad4c4) 4%, var(--mo-surface-app));
+  height: 42px;
+  background: color-mix(in srgb, var(--mo-wav-track) 4%, var(--mo-surface-app));
 }
 .multicam-sync-track.is-wav-track .multicam-sync-track-label strong {
-  color: var(--mo-wav-track, #7ad4c4);
+  color: var(--mo-wav-track);
   font-family: var(--mo-font-mono);
 }
 .multicam-sync-track-lane.is-wav-lane {
-  height: 38px;
+  height: 36px;
 }
 .multicam-sync-clip.is-wav-clip {
-  border-color: color-mix(in srgb, var(--mo-wav-track, #7ad4c4) 62%, var(--mo-border-default));
+  border-color: color-mix(in srgb, var(--mo-wav-track) 48%, var(--mo-border-subtle));
   background:
     repeating-linear-gradient(
       90deg,
-      color-mix(in srgb, var(--mo-wav-track, #7ad4c4) 34%, transparent) 0 2px,
+      color-mix(in srgb, var(--mo-wav-track) 28%, transparent) 0 2px,
       transparent 2px 5px
     ),
-    color-mix(in srgb, var(--mo-wav-track, #7ad4c4) 14%, var(--mo-surface-raised));
+    color-mix(in srgb, var(--mo-wav-track) 12%, var(--mo-surface-raised));
 }
 .multicam-sync-export { flex: 0 0 auto; padding: 16px 18px 20px; border-top: 1px solid var(--mo-border-subtle, #202830); }
 .multicam-sync-export-heading { display: flex; justify-content: space-between; gap: 12px; }
@@ -930,33 +945,6 @@ html[data-mirrororder-theme] .sync-more-menu-popover > button:hover {
   gap: 6px;
 }
 
-/* Frame.io v4 / Broadcast Darkroom Sync Stage Elevation */
-.multicam-sync-stage {
-  background:
-    radial-gradient(680px circle at 50% 45%, rgba(74, 144, 242, 0.06), transparent 70%),
-    #040507;
-}
-.multicam-sync-controls {
-  border-top: 1px solid var(--mo-border-subtle);
-  border-bottom: 1px solid var(--mo-border-subtle);
-  background: linear-gradient(180deg, #13161e 0%, #0e1016 100%);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
-}
-.multicam-sync-timecode,
-.multicam-sync-controls .timecode {
-  display: inline-flex;
-  align-items: center;
-  padding: 4px 10px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 6px;
-  background: #06080c;
-  color: #e8f1ff;
-  font-family: var(--mo-font-mono);
-  font-variant-numeric: tabular-nums;
-  letter-spacing: 0.06em;
-  box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.65), 0 0 12px rgba(74, 144, 242, 0.08);
-}
-
 .sync-offset-card {
   display: grid;
   gap: 8px;
@@ -1054,21 +1042,6 @@ html[data-mirrororder-theme="light"] .sync-monitor-pane {
   display: flex;
   gap: 6px;
 }
-.sync-recording-source-card {
-  width: 100%;
-  display: grid;
-  gap: 8px;
-  padding: 10px 11px;
-  border: 1px solid var(--mo-border-subtle);
-  border-radius: 7px;
-  background: var(--mo-surface-control);
-}
-.sync-recording-source-card p {
-  margin: 0;
-  color: var(--mo-text-secondary);
-  font-size: 11.5px;
-  line-height: 1.5;
-}
 .sync-recording-triage-tabs {
   display: flex;
   flex-wrap: wrap;
@@ -1102,4 +1075,248 @@ html[data-mirrororder-theme="light"] .sync-monitor-pane {
 .sync-waveform-reference {
   margin-bottom: 4px;
   opacity: 0.78;
+}
+
+.sync-header-view-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--mo-border-subtle);
+  border-radius: var(--mo-radius-control, 8px);
+  background: var(--mo-surface-app);
+}
+.sync-header-view-group > button {
+  min-height: 24px;
+  padding: 2px 9px;
+  border: 0;
+  border-radius: calc(var(--mo-radius-control, 8px) - 2px);
+  background: transparent;
+  color: var(--mo-text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+.sync-header-view-group > button:hover {
+  color: var(--mo-text-primary);
+  background: var(--mo-surface-hover);
+}
+.sync-header-view-group > button[aria-pressed="true"] {
+  color: var(--mo-text-primary);
+  background: var(--mo-surface-raised);
+  box-shadow: var(--mo-shadow-panel);
+}
+
+.sync-inspector-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--mo-border-subtle);
+  border-radius: var(--mo-radius-control, 8px);
+  background: var(--mo-surface-app);
+}
+.sync-inspector-tabs > button {
+  min-height: 24px;
+  padding: 2px 9px;
+  border: 0;
+  border-radius: calc(var(--mo-radius-control, 8px) - 2px);
+  background: transparent;
+  color: var(--mo-text-secondary);
+  font-size: 12px;
+  font-weight: 550;
+  transition: background-color 120ms var(--mo-ease), color 120ms var(--mo-ease);
+}
+.sync-inspector-tabs > button:hover {
+  color: var(--mo-text-primary);
+}
+.sync-inspector-tabs > button[aria-selected="true"] {
+  color: var(--mo-text-primary);
+  background: var(--mo-surface-raised);
+  box-shadow: var(--mo-shadow-panel);
+}
+
+.sync-recording-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--mo-border-subtle);
+  border-radius: var(--mo-radius-pane);
+  background: var(--mo-surface-raised);
+}
+.sync-recording-toolbar-meta {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.sync-recording-toolbar-meta strong {
+  color: var(--mo-text-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.sync-recording-toolbar-meta span {
+  color: var(--mo-text-secondary);
+  font-size: 11.5px;
+}
+.sync-realign-btn {
+  flex: none;
+  min-height: 28px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.sync-manage-panel {
+  display: grid;
+  gap: 14px;
+}
+.sync-manage-section {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--mo-border-subtle);
+  border-radius: var(--mo-radius-pane);
+  background: var(--mo-surface-raised);
+}
+.sync-manage-section h4 {
+  margin: 0;
+  color: var(--mo-text-primary);
+  font-size: 12.5px;
+  font-weight: 620;
+  letter-spacing: -0.01em;
+}
+.sync-manage-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.sync-manage-section-head button {
+  min-height: 26px;
+  padding: 2px 9px;
+  font-size: 11.5px;
+}
+.sync-manage-action-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px;
+  border: 1px solid var(--mo-border-subtle);
+  border-radius: var(--mo-radius-control, 8px);
+  background: var(--mo-surface-pane);
+}
+.sync-manage-action-row strong {
+  display: block;
+  color: var(--mo-text-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+  margin-bottom: 2px;
+}
+.sync-manage-action-row small,
+.sync-manage-hint {
+  margin: 0;
+  color: var(--mo-text-secondary);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+.sync-manage-action-row > button {
+  flex: none;
+  min-height: 30px;
+  padding: 4px 12px;
+  font-size: 12px;
+  color: var(--mo-action-text);
+  background: var(--mo-action-fill);
+  border-color: var(--mo-action-fill);
+}
+.sync-manage-secondary-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.sync-manage-secondary-actions > button {
+  min-height: 28px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+.sync-manage-danger-row {
+  display: grid;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--mo-border-subtle);
+}
+.sync-manage-danger-row small {
+  color: var(--mo-text-secondary);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+.sync-manage-danger-row > button {
+  justify-self: start;
+  min-height: 28px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+.sync-manage-toggles {
+  display: grid;
+  gap: 8px;
+}
+.sync-manage-toggle-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  cursor: pointer;
+}
+.sync-manage-toggle-row input {
+  margin-top: 2px;
+}
+.sync-manage-toggle-row strong {
+  display: block;
+  color: var(--mo-text-primary);
+  font-size: 12.5px;
+  font-weight: 560;
+}
+.sync-manage-toggle-row small {
+  display: block;
+  color: var(--mo-text-secondary);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+.sync-triage-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  min-width: 0;
+}
+.sync-spot-check-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--mo-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.sync-spot-check-summary strong {
+  color: var(--mo-text-primary);
+  font-weight: 620;
+}
+.sync-spot-check-summary code {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--mo-surface-raised);
+  border: 1px solid var(--mo-border-subtle);
+  color: var(--mo-text-primary);
+  font-family: var(--mo-font-mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+.sync-copy-tc {
+  min-height: 26px;
+  padding: 0 8px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+.sync-copy-tc:active:not(:disabled) {
+  transform: scale(0.97);
 }

@@ -95,12 +95,23 @@ def build_resolve_plan(
     report = json.loads((output / "sync" / "sync_report.json").read_text(encoding="utf-8"))
     alignment = report.get("recording_alignment", {})
     rec_placements = (timeline.get("recordings") or {}).get("placements") or []
-    rec_at_by_id = {str(row.get("media_id") or ""): int(row["at"]) for row in rec_placements if isinstance(row, dict) and row.get("media_id")}
-    if alignment.get("status") == "confirmed" and alignment.get("sync_task_id") == timeline["task"]["task_id"]:
+    rec_delta_by_id = {
+        str(row.get("media_id") or ""): int(row.get("manual_offset_frames", 0) or 0)
+        for row in rec_placements
+        if isinstance(row, dict) and row.get("media_id")
+    }
+    alignment_current = (
+        isinstance(alignment, dict)
+        and alignment.get("status") == "confirmed"
+        and alignment.get("sync_task_id") == timeline["task"]["task_id"]
+    )
+    if alignment_current:
         for entry in alignment.get("placements", []):
             track = str(entry["track"]).strip()
             name = str(entry["name"])
-            start = rec_at_by_id.get(str(entry.get("media_id") or ""), entry["at"])
+            raw_at = entry["at"]
+            delta = rec_delta_by_id.get(str(entry.get("media_id") or ""), 0)
+            start = max(0, raw_at + delta) if type(raw_at) is int and delta else raw_at
             source, length = entry["source"], entry["frames"]
             if not track or track in timeline["cameras"] or Path(name).suffix.lower() != ".wav":
                 raise ValueError("同期录音需使用独立具名音轨与 WAV 文件")
@@ -126,9 +137,39 @@ def build_resolve_plan(
     if not recordings:
         diagnostics.append({"code": "original_recordings_not_exported", "message": "未导出独立原 WAV：缺少同一同步版本确认的录音摆位，或录音均在画面范围外。机内参考声不等于独立录音交付。"})
     inventory = report.get("recording_inventory", {})
-    required_ids = {row.get("media_id") for row in inventory.get("candidates", []) if row.get("media_id")}
-    exported_ids = {row["media_id"] for row in recordings}
-    if required_ids - exported_ids or inventory.get("unreadable_entries") or inventory.get("derived_candidates_excluded"):
+    inv_candidates = [
+        row for row in inventory.get("candidates", [])
+        if isinstance(row, dict) and row.get("media_id")
+    ]
+    required_ids = {str(row["media_id"]) for row in inv_candidates}
+    exported_ids = {str(row["media_id"]) for row in recordings}
+    missing_ids = required_ids - exported_ids
+    evidence_by_id = {
+        str(row["media_id"]): row
+        for row in (alignment.get("evidence") or [])
+        if isinstance(row, dict) and row.get("media_id")
+    } if isinstance(alignment, dict) else {}
+    inv_by_id = {str(row["media_id"]): row for row in inv_candidates}
+    if missing_ids:
+        unaccounted_ids: set[str] = set()
+        if not alignment_current or not recordings:
+            unaccounted_ids = set(missing_ids)
+        else:
+            for mid in missing_ids:
+                ev = evidence_by_id.get(mid)
+                inv_row = inv_by_id.get(mid) or {}
+                if ev is not None and (ev.get("status") == "unresolved" or ev.get("reason")):
+                    continue
+                if inv_row.get("status") in {"invalid_or_empty_audio", "unsupported_or_unreadable_audio"}:
+                    continue
+                unaccounted_ids.add(mid)
+        if unaccounted_ids:
+            raise ValueError("独立录音交付不完整：原 WAV 候选缺少当前同步版本的可信摆位或素材无法读取；保留现有同步结果，不用机内声冒充完整录音交付")
+        diagnostics.append({
+            "code": "original_recordings_partial_coverage",
+            "message": f"已导出 {len(exported_ids)} 条已确认同期原 WAV，另有 {len(missing_ids)} 条未上轨（空文件、时长过短、无对应机位画面或波形证据不足，详见录音复核表）；未用机内声冒充。",
+        })
+    if inventory.get("unreadable_entries") or inventory.get("derived_candidates_excluded"):
         raise ValueError("独立录音交付不完整：原 WAV 候选缺少当前同步版本的可信摆位或素材无法读取；保留现有同步结果，不用机内声冒充完整录音交付")
     recordings.sort(key=lambda item: (item["track"], item["at"]))
     for prior, entry in zip(recordings, recordings[1:]):

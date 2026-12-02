@@ -29,6 +29,7 @@ def settings_path() -> Path:
 def _default() -> dict[str, Any]:
     return {
         "version": 4,
+        "auto_transcribe_after_sync": False,
         "local_vision_enabled": False,
         "local_vision_model": DEFAULT_LOCAL_VISION_MODEL,
         "face_identity_enabled": False,
@@ -70,6 +71,7 @@ def _profile(raw: dict[str, Any], key: str, legacy_key: str, allowed: dict[str, 
 def load_runtime_settings() -> dict[str, Any]:
     payload = _default()
     raw = _read_raw()
+    payload["auto_transcribe_after_sync"] = bool(raw.get("auto_transcribe_after_sync", payload["auto_transcribe_after_sync"]))
     payload["local_vision_enabled"] = bool(raw.get("local_vision_enabled", payload["local_vision_enabled"]))
     payload["face_identity_enabled"] = bool(raw.get("face_identity_enabled", payload["face_identity_enabled"]))
     payload["speaker_identity_enabled"] = bool(raw.get("speaker_identity_enabled", payload["speaker_identity_enabled"]))
@@ -97,6 +99,8 @@ def save_runtime_settings(raw: object) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError("本机运行时设置必须是对象")
     payload = load_runtime_settings()
+    if "auto_transcribe_after_sync" in raw:
+        payload["auto_transcribe_after_sync"] = bool(raw["auto_transcribe_after_sync"])
     if "local_vision_enabled" in raw:
         payload["local_vision_enabled"] = bool(raw["local_vision_enabled"])
     if "face_identity_enabled" in raw:

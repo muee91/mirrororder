@@ -53,17 +53,29 @@ def _probe_audio_with_ffprobe(path: Path) -> tuple[tuple[int, int, int, float], 
         tags = payload.get("format", {}).get("tags", {})
     except (KeyError, TypeError, ValueError, StopIteration):
         return None
-    if sample_rate <= 0 or channels <= 0 or duration <= 0:
+    if sample_rate <= 0 or channels <= 0:
         return None
+    if duration <= 0:
+        sample_count = frame_count if frame_count > 0 else 0
+        return (sample_rate, sample_count, channels, 0.0), _recording_clock_hint(
+            path, tags if isinstance(tags, dict) else None
+        )
     sample_count = frame_count if frame_count > 0 else round(duration * sample_rate)
     if sample_count <= 0:
-        return None
+        return (sample_rate, 0, channels, 0.0), _recording_clock_hint(
+            path, tags if isinstance(tags, dict) else None
+        )
     return (sample_rate, sample_count, channels, duration), _recording_clock_hint(
         path, tags if isinstance(tags, dict) else None
     )
 
 
 def _probe_audio(path: Path) -> tuple[tuple[int, int, int, float], dict[str, str | int]] | None:
+    try:
+        if path.stat().st_size == 0:
+            return (0, 0, 0, 0.0), _recording_clock_hint(path)
+    except OSError:
+        return None
     try:
         with wave.open(str(path), "rb") as audio:
             sample_rate = audio.getframerate()

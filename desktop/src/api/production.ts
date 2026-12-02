@@ -170,6 +170,7 @@ export interface IdentityRow {
   example?: Record<string, unknown> | null;
   occurrences: IdentityOccurrence[];
   role_candidates?: IdentityRoleCandidate[];
+  co_actors?: Array<{ role_name: string; takes: number }>;
   suggested_role_name?: string;
   suggested_role_confidence?: number;
   suggested_role_source?: string;
@@ -621,6 +622,7 @@ export class ProductionClient {
       roleName: string;
       disposition?: "active" | "extra" | "ignored";
       mergeSameRole?: boolean;
+      confirmed?: boolean;
     },
   ): Promise<IdentityRow> {
     const identityId = write.identityId.trim();
@@ -636,6 +638,7 @@ export class ProductionClient {
           role_name: write.roleName.trim(),
           ...(write.disposition ? { disposition: write.disposition } : {}),
           ...(write.mergeSameRole ? { merge_same_role: true } : {}),
+          ...(typeof write.confirmed === "boolean" ? { confirmed: write.confirmed } : {}),
         }),
       },
     );
@@ -644,7 +647,7 @@ export class ProductionClient {
 
   async batchIdentityDisposition(
     projectId: string,
-    write: { identityIds: string[]; disposition: "active" | "extra" | "ignored"; roleName?: string },
+    write: { identityIds: string[]; disposition: "active" | "extra" | "ignored"; roleName?: string; confirmed?: boolean },
   ): Promise<IdentityRow[]> {
     const response = await requestJson<{ identities: IdentityRow[] }>(
       this.baseUrl,
@@ -655,6 +658,7 @@ export class ProductionClient {
           identity_ids: write.identityIds,
           disposition: write.disposition,
           role_name: (write.roleName ?? "").trim(),
+          ...(typeof write.confirmed === "boolean" ? { confirmed: write.confirmed } : {}),
         }),
       },
     );

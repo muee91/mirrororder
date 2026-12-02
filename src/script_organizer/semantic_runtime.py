@@ -219,17 +219,35 @@ def _suggest_actions(
             })
     if not has_results and not coverage["semantic_documents"] and (coverage["transcribed_clips"] or steward["slate"]["with_notes"]):
         actions.append({
-            "action": "submit_task", "task_type": "semantic_index", "label": "刷新语义索引",
-            "description": "把已有转写与场记写入本地检索索引，加快后续提问检索。", "targets": {},
+            "action": "submit_task", "task_type": "semantic_index", "label": "更新搜索索引",
+            "description": "把已有对白转写和场记同步到搜索里，马上就能按台词检索。", "targets": {},
         })
     return actions
 
 
 def _append_filename_matches(project: Any, payload: dict[str, Any], text: str, limit: int) -> None:
     """Search existing clip names even when no semantic index has been built."""
+    from .semantic_index import _format_master_tc
+    from .timebase import fcpxml_project_timebase, timebase_fps
+
     results = payload["results"]
     matched_clips = {row.get("clip_id") for row in results}
     needle = text.casefold()
+    fps = 25.0
+    output_dir = getattr(getattr(project, "config", None), "output_dir", None)
+    if output_dir:
+        sync_file = Path(output_dir) / "sync" / "synchronized.fcpxml"
+        if sync_file.is_file():
+            tb = fcpxml_project_timebase(sync_file)
+            if tb.get("status") == "confirmed":
+                fps = timebase_fps(tb, 25.0)
+    clip_group: dict[str, dict[str, Any]] = {}
+    for group in project.index.get("groups", []):
+        if not isinstance(group, dict):
+            continue
+        for member in group.get("members", []):
+            if isinstance(member, dict) and member.get("clip_id"):
+                clip_group[str(member["clip_id"])] = group
     for clip in project.index.get("clips", []):
         if len(results) >= limit:
             break
@@ -239,12 +257,33 @@ def _append_filename_matches(project: Any, payload: dict[str, Any], text: str, l
         name = PurePosixPath(str(clip.get("name") or "").replace(chr(92), "/")).name
         if not clip_id or clip_id in matched_clips or not name or needle not in name.casefold():
             continue
+        group = clip_group.get(str(clip_id))
+        tl_start = max(0.0, float(clip.get("timeline_start", (group or {}).get("start", 0)) or 0))
+        take_index = int((group or {}).get("take_index", 0) or 0)
+        cameras = [str(c) for c in ((group or {}).get("cameras") or []) if str(c)][:12]
         results.append({
-            "document_id": f"file:{clip_id}", "group_id": "", "clip_id": clip_id,
-            "media_id": str(clip.get("media_id") or ""), "source": "file", "source_label": "文件名",
-            "score": 0.0, "keyword_rank": None, "vector_rank": None, "vector_similarity": None,
-            "start": 0.0, "end": 0.0, "snippet": name,
-            "metadata": {"file_name": name, "camera": str(clip.get("camera") or "")},
+            "document_id": f"file:{clip_id}",
+            "group_id": str((group or {}).get("group_id") or ""),
+            "clip_id": clip_id,
+            "media_id": str(clip.get("media_id") or ""),
+            "source": "file",
+            "source_label": "文件名",
+            "score": 0.0,
+            "keyword_rank": None,
+            "vector_rank": None,
+            "vector_similarity": None,
+            "start": 0.0,
+            "end": float(clip.get("duration", 0) or 0),
+            "snippet": name,
+            "metadata": {
+                "file_name": name,
+                "camera": str(clip.get("camera") or ""),
+                **({"cameras": cameras} if cameras else {}),
+                **({"take_index": take_index} if take_index > 0 else {}),
+                "master_time": round(tl_start, 3),
+                "master_tc": _format_master_tc(tl_start, fps),
+                "fps": fps,
+            },
         })
         matched_clips.add(clip_id)
     payload["summary"]["returned"] = len(results)
@@ -634,10 +673,13 @@ def answer_project_question(self: Any, message: str, *, context: dict | None = N
         if attempted:
             answer = self._complete_answer(
                 system=(
-                    "你是小镜，服务短剧后期制作。按提问时的选区、已记录的同步状态、画面、实际对白和人工场记回答。"
-                    "缺少证据就说明缺什么。剧本正文与实拍对白分开。不要推测说话人、精确可用时段或画面错帧数。"
-                    "整组 Take 的场记或画面只能按整组引用。场记和候选不能升级成最终归属或 Best/Reject。不要声称执行了未发生的动作。"
-                    "项目进度以已记录的项目总览为准。引用检索结果时，注明已知的机位、景别和时间范围。"
+                    "你是小镜，服务短剧后期制作的中文剪辑助手。回答要简洁、直接、说人话：先给明确结论，再给最多 2–3 条关键事实和下一步操作，不要罗列全项目流水账。"
+                    "【核心产品原则：同步优先】镜序的第一交付物是多机位同步母版与剪辑软件工程。"
+                    "只要 delivery_status 显示同步母版已就绪且素材目录可读，就可以直接导出给剪辑师开始剪辑；"
+                    "未做场记、未做转写、未完成剧本归集、未做画面分析或未做选片都属于可选的后台辅助，绝不阻塞导出同步母版给剪辑师。"
+                    "如某款剪辑软件（如达芬奇 Resolve）的工程文件还没点生成，直接提示去「导出工程」一键生成即可，同时说明哪些软件的工程已经就绪。"
+                    "【语言纪律】严禁照抄任何内部英文字段名、状态枚举或代码任务名（例如禁止输出 annotated/usable、Best/Keep/Reject、align_recordings、group_id、media_id、visual_indexed_groups 等），统一翻成自然中文。"
+                    "【事实纪律】严格按已记录证据回答，缺少证据就说明缺什么；剧本正文与实拍对白分开；不要推测说话人、精确可用时段或错帧数；场记和候选不能升级成最终决定；不要声称执行了未发生的动作。"
                     '输出严格JSON：{"answer":"中文回答"}。'
                 ),
                 context={"question": text, "conversation_history": history, "semantic_retrieval": retrieval,

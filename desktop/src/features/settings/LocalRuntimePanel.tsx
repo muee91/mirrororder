@@ -36,7 +36,8 @@ function runtimeStatusLabel(value: string): string {
 }
 
 function statusSummary(next: LocalRuntimePayload): string {
-  return `本地 AI ${runtimeStatusLabel(next.vision.status)} · 人脸 ${runtimeStatusLabel(next.identity.face.status)} · 声纹 ${runtimeStatusLabel(next.identity.speaker.status)}`;
+  const autoAsr = next.auto_transcribe_after_sync ? "同步后自动转写已开启" : "同步后自动转写未开启";
+  return `${autoAsr} · 本地 AI ${runtimeStatusLabel(next.vision.status)} · 人脸 ${runtimeStatusLabel(next.identity.face.status)} · 声纹 ${runtimeStatusLabel(next.identity.speaker.status)}`;
 }
 
 function shouldOfferRecovery(status: string, lastError?: string): boolean {
@@ -158,7 +159,7 @@ export function LocalRuntimePanel({ baseUrl }: Props) {
     <div className="production-panel status-card local-runtime-card">
       <div className="parse-heading">
         <div>
-          <h3>本地 AI 与身份识别</h3>
+          <h3>本地 AI 与后台整理</h3>
         </div>
         <button
           type="button"
@@ -179,6 +180,15 @@ export function LocalRuntimePanel({ baseUrl }: Props) {
       {runtime ? (
         <>
           <div className="runtime-switch-grid">
+            <label className="settings-check" title="多机位同步完成后自动在后台按 Take 去重转写对白，不阻塞同步母版交付；转写后可按台词搜 Take">
+              <input
+                type="checkbox"
+                checked={Boolean(runtime.auto_transcribe_after_sync)}
+                disabled={locked}
+                onChange={(event) => void action({ action: "set", auto_transcribe_after_sync: event.target.checked }, event.target.checked ? "正在开启同步后自动转写…" : "正在关闭同步后自动转写…")}
+              />
+              <span>同步后自动后台转写对白</span>
+            </label>
             <label className="settings-check">
               <input type="checkbox" checked={runtime.local_vision_enabled} disabled={locked} onChange={(event) => void setCapability("vision", event.target.checked)} />
               <span>本地多模态模型</span>

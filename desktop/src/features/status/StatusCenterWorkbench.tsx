@@ -132,7 +132,7 @@ function taskLabel(task: ProjectTaskRecord): string {
     media_inventory_scan: "素材扫描",
     waveform_build: "波形生成",
     multicam_sync: "多机位同步",
-    align_recordings: "独立录音对齐",
+    align_recordings: "多机位同步",
     incremental_analyze: "增量素材分析",
     auto_resolve: "剧本归集整理",
     transcribe: "转写",

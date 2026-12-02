@@ -119,7 +119,7 @@ describe("AssistantModelsPanel unified multimodal setup", () => {
     });
   });
 
-  it("labels unconfirmed recordings as alignment work", () => {
-    expect(syncRecordingStatusLabel({ recordings: undefined, recording_summary: { status: "unconfirmed", candidate_count: 3, placed_count: 0, unplaced_count: 3, invalid_count: 0 } })).toEqual({ label: "3 条录音待对齐", state: "unconfirmed" });
+  it("labels unconfirmed recordings as sync work", () => {
+    expect(syncRecordingStatusLabel({ recordings: undefined, recording_summary: { status: "unconfirmed", candidate_count: 3, placed_count: 0, unplaced_count: 3, invalid_count: 0 } })).toEqual({ label: "3 条待同步", state: "unconfirmed" });
   });
 });

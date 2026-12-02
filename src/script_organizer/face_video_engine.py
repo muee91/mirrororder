@@ -804,7 +804,7 @@ def build_camera_face_tracks(
                     and not is_eyes_closed
                     and best_norm >= ADAFACE_CORE_QUALITY_NORM
                     and frontal >= 0.30
-                    and min_side >= 42.0
+                    and min_side >= 32.0
                 )
                 else "weak"
             )
@@ -920,7 +920,7 @@ def _is_core_track(track: dict[str, Any]) -> bool:
     frontal = float(track.get("frontal_score", 0.5) or 0.5)
     bw = float(track.get("bw", 64.0) or 64.0)
     bh = float(track.get("bh", 64.0) or 64.0)
-    return float(qnorm) >= ADAFACE_CORE_QUALITY_NORM and frontal >= 0.30 and min(bw, bh) >= 42.0
+    return float(qnorm) >= ADAFACE_CORE_QUALITY_NORM and frontal >= 0.30 and min(bw, bh) >= 32.0
 
 
 def _clothing_similarity(tracks: list[dict[str, Any]], members_a: list[int], members_b: list[int]) -> float:
@@ -1147,6 +1147,8 @@ def cluster_face_tracks(
                 c["anchor_id"] = best_a
 
     # Stage 1: Global Constrained Average-Linkage HAC
+    is_high_dim = bool(norm_tracks and len(norm_tracks[0]["vec"]) >= 256)
+    conflict_override_sim = 0.66 if is_high_dim else 0.78
     if np is not None and S_np is not None:
         while len(micro) > 1:
             C = np.stack([c["centroid_np"] for c in micro], axis=0)
@@ -1169,24 +1171,41 @@ def cluster_face_tracks(
                 if ca["anchor_id"] and cb["anchor_id"] and ca["anchor_id"] != cb["anchor_id"]:
                     continue
                 thresh = core_threshold + (0.04 if (ca["anchor_id"] or cb["anchor_id"]) else 0.0)
-                if float(cand_scores[idx]) < thresh:
+                cand_sim = float(cand_scores[idx])
+                if cand_sim < thresh:
                     continue
-                if ca["conflicts"] & cb["member_set"]:
-                    # Hard Cannot-Link prevents merging two co-occurring actors in the same frame.
-                    # Only override when centroid identity certainty is overwhelming (>= 0.72) AND
-                    # conflicts are a tiny noisy fraction (< 15% of the smaller cluster, e.g. burst
-                    # re-detection or mirror reflection).
-                    if float(cand_scores[idx]) < 0.72 or min(len(ca["members"]), len(cb["members"])) < 3:
-                        continue
-                    n_conf = sum(1 for m in cb["members"] if conflict_with[m] & ca["member_set"])
-                    if n_conf / float(min(len(ca["members"]), len(cb["members"]))) >= 0.15:
-                        continue
                 ma = ca["members"][:16]
                 mb = cb["members"][:16]
                 cross = np.sort(S_np[np.ix_(ma, mb)].ravel())
                 top_k = cross[-min(4, cross.size):]
-                if top_k.size == 0 or float(np.mean(top_k)) < thresh - 0.02:
+                top_k_mean = float(np.mean(top_k)) if top_k.size else 0.0
+                if top_k.size == 0 or top_k_mean < thresh - 0.02:
                     continue
+                # Anti-bimodal guard: two crisp multi-track clusters of different people
+                # can share a handful of 0.38-0.42 edge pairs while their median pairwise
+                # similarity is only ~0.26. Require consistent cross-cluster median and
+                # stronger centroid agreement when both clusters are frontal.
+                if is_high_dim and min(len(ma), len(mb)) >= 3:
+                    med_cross = float(np.median(cross))
+                    if med_cross < 0.34:
+                        continue
+                    fa = sorted(norm_tracks[m]["frontal_score"] for m in ca["members"])
+                    fb = sorted(norm_tracks[m]["frontal_score"] for m in cb["members"])
+                    if fa[len(fa) // 2] >= 0.65 and fb[len(fb) // 2] >= 0.65 and cand_sim < max(thresh, 0.44):
+                        continue
+                if ca["conflicts"] & cb["member_set"]:
+                    # Hard Cannot-Link prevents merging two co-occurring actors in the same frame.
+                    # Override when identity certainty is overwhelming (e.g. same actor split by
+                    # camera-pan track drift or _split_inconsistent_track sharing a boundary frame:
+                    # 512-D WebFace600K different-person centroids stay < 0.35, while same-actor
+                    # fragments hit 0.70-0.96).
+                    overwhelming_same = cand_sim >= conflict_override_sim and top_k_mean >= conflict_override_sim
+                    if not overwhelming_same:
+                        if cand_sim < 0.72 or min(len(ca["members"]), len(cb["members"])) < 3:
+                            continue
+                        n_conf = sum(1 for m in cb["members"] if conflict_with[m] & ca["member_set"])
+                        if n_conf / float(min(len(ca["members"]), len(cb["members"]))) >= 0.15:
+                            continue
                 best_pair = (a, b)
                 break
             if best_pair is None:
@@ -1219,18 +1238,29 @@ def cluster_face_tracks(
                     sc = _cosine(ca["centroid"], cb["centroid"])
                     if sc < thresh:
                         continue
-                    if ca["conflicts"] & cb["member_set"]:
-                        if sc < 0.72 or min(len(ca["members"]), len(cb["members"])) < 3:
-                            continue
-                        n_conf = sum(1 for m in cb["members"] if conflict_with[m] & ca["member_set"])
-                        if n_conf / float(min(len(ca["members"]), len(cb["members"]))) >= 0.15:
-                            continue
                     ma = ca["members"][:16]
                     mb = cb["members"][:16]
                     cross = sorted((_cosine(norm_tracks[ia]["vec"], norm_tracks[ib]["vec"]) for ia in ma for ib in mb), reverse=True)
                     top_k = cross[: min(4, len(cross))]
-                    if not top_k or (sum(top_k) / len(top_k)) < thresh - 0.02:
+                    top_k_mean = (sum(top_k) / len(top_k)) if top_k else 0.0
+                    if not top_k or top_k_mean < thresh - 0.02:
                         continue
+                    if is_high_dim and min(len(ma), len(mb)) >= 3:
+                        med_cross = cross[len(cross) // 2]
+                        if med_cross < 0.34:
+                            continue
+                        fa = sorted(norm_tracks[m]["frontal_score"] for m in ca["members"])
+                        fb = sorted(norm_tracks[m]["frontal_score"] for m in cb["members"])
+                        if fa[len(fa) // 2] >= 0.65 and fb[len(fb) // 2] >= 0.65 and sc < max(thresh, 0.44):
+                            continue
+                    if ca["conflicts"] & cb["member_set"]:
+                        overwhelming_same = sc >= conflict_override_sim and top_k_mean >= conflict_override_sim
+                        if not overwhelming_same:
+                            if sc < 0.72 or min(len(ca["members"]), len(cb["members"])) < 3:
+                                continue
+                            n_conf = sum(1 for m in cb["members"] if conflict_with[m] & ca["member_set"])
+                            if n_conf / float(min(len(ca["members"]), len(cb["members"]))) >= 0.15:
+                                continue
                     if sc > best_score:
                         best_score = sc
                         best_pair_py = (a, b)
@@ -1248,7 +1278,7 @@ def cluster_face_tracks(
 
     # Stage 1.5: Cross-pose prototype bridge & clothing-assisted consolidation
     # Safely merges frontal + 3/4-profile clusters of the same actor without loosening global HAC.
-    bridge_floor = max(0.28, core_threshold - 0.06)
+    bridge_floor = max(0.32, core_threshold - 0.04)
     while len(micro) > 1:
         best_bridge: tuple[int, int] | None = None
         best_bridge_score = -1.0
@@ -1270,6 +1300,7 @@ def cluster_face_tracks(
                     cross = np.sort(S_np[np.ix_(ma, mb)].ravel())
                     top_k = cross[-min(3, cross.size) :]
                     top_cross = float(np.mean(top_k)) if top_k.size else c_sim
+                    med_cross_b = float(np.median(cross)) if cross.size else c_sim
                 else:
                     cross_py = sorted(
                         (_cosine(norm_tracks[ia]["vec"], norm_tracks[ib]["vec"]) for ia in ma for ib in mb),
@@ -1277,10 +1308,26 @@ def cluster_face_tracks(
                     )
                     top_k_py = cross_py[: min(3, len(cross_py))]
                     top_cross = (sum(top_k_py) / len(top_k_py)) if top_k_py else c_sim
+                    med_cross_b = cross_py[len(cross_py) // 2] if cross_py else c_sim
+
+                # Cross-pose bridge is ONLY for merging a pose-shifted/profile cluster with
+                # its frontal counterpart — never two already-frontal distinct actors.
+                if is_high_dim and min(len(ma), len(mb)) >= 3:
+                    if med_cross_b < 0.32:
+                        continue
+                    fa = sorted(norm_tracks[m]["frontal_score"] for m in ca["members"])
+                    fb = sorted(norm_tracks[m]["frontal_score"] for m in cb["members"])
+                    if fa[len(fa) // 2] >= 0.65 and fb[len(fb) // 2] >= 0.65 and c_sim < 0.44:
+                        continue
 
                 cloth_sim = _clothing_similarity(norm_tracks, ma, mb)
                 prototype_bridge = top_cross >= (core_threshold + 0.02)
-                clothing_bridge = (cloth_sim >= 0.80) and (top_cross >= core_threshold - 0.03)
+                clothing_bridge = (
+                    (cloth_sim >= 0.82)
+                    and (c_sim >= (max(bridge_floor, 0.36) if is_high_dim else bridge_floor))
+                    and (top_cross >= core_threshold - 0.02)
+                    and (not is_high_dim or med_cross_b >= 0.32)
+                )
                 if not (prototype_bridge or clothing_bridge):
                     continue
                 # Verify clear margin over any third competing cluster for the smaller cluster
@@ -1329,10 +1376,28 @@ def cluster_face_tracks(
     singleton_indices: list[int] = []
     for c in micro:
         takes = len({norm_tracks[m]["group_id"] for m in c["members"] if norm_tracks[m]["group_id"]})
-        if c["anchor_id"] or takes >= eff_min_takes:
+        if c["anchor_id"]:
             core_clusters.append(c)
-        else:
-            singleton_indices.extend(c["members"])
+            continue
+        if takes >= eff_min_takes:
+            # Prevent low-norm non-face / hair / bowed-head detections from forming a
+            # "trash-magnet" core cluster that vacuums up hundreds of weak frames in Stage 2.
+            qnorms = sorted(
+                float(norm_tracks[m]["quality_norm"])
+                for m in c["members"]
+                if norm_tracks[m]["quality_norm"] is not None
+            )
+            fronts = sorted(float(norm_tracks[m]["frontal_score"]) for m in c["members"])
+            is_low_quality_magnet = False
+            if qnorms:
+                med_q = qnorms[len(qnorms) // 2]
+                med_f = fronts[len(fronts) // 2] if fronts else 0.5
+                if med_q < 17.5 or (med_q < 18.2 and med_f < 0.45):
+                    is_low_quality_magnet = True
+            if not is_low_quality_magnet:
+                core_clusters.append(c)
+                continue
+        singleton_indices.extend(c["members"])
 
     # Stage 2: Margin-gated attachment of weak & singleton tracks to Core Actors; promote crisp cameos; drop junk
     dropped: list[int] = []
@@ -1346,7 +1411,15 @@ def cluster_face_tracks(
         tr = norm_tracks[i]
         c_i = conflict_with[i]
         is_degraded_weak = bool(tr["is_blurry"] or tr["is_occluded"] or tr["is_monochrome"])
+        is_unreadable_head = bool(
+            tr["quality_norm"] is not None and float(tr["quality_norm"]) < 14.0 and float(tr["frontal_score"]) < 0.25
+        )
         req_thresh = attach_threshold + (0.04 if is_degraded_weak else 0.0)
+        if is_unreadable_head:
+            req_thresh = max(req_thresh, 0.50)
+        # Hard centroid floor prevents an unrelated actor from being swallowed into
+        # a large cluster via one or two noisy prototype frames (e.g. cos~0.18).
+        min_centroid_sim = max(0.50 if is_unreadable_head else 0.28, req_thresh - 0.05)
         best_ci = -1
         best_s = -1.0
         second_s = -1.0
@@ -1355,14 +1428,15 @@ def cluster_face_tracks(
             for ci_raw in np.argsort(-c_sims):
                 ci = int(ci_raw)
                 c_sim = float(c_sims[ci])
-                if c_sim < req_thresh - 0.14:
+                if c_sim < min_centroid_sim:
                     break
                 c = core_clusters[ci]
-                if c_i & c["member_set"]:
-                    continue
                 m_idx = c["members"][:24]
                 top_m = np.sort(S_np[i, m_idx])[-min(2, len(m_idx)) :]
                 m_sim = float(np.mean(top_m)) if top_m.size else c_sim
+                if c_i & c["member_set"]:
+                    if not (c_sim >= conflict_override_sim and m_sim >= conflict_override_sim):
+                        continue
                 sim = 0.60 * c_sim + 0.40 * m_sim
                 if sim > best_s:
                     second_s = best_s
@@ -1372,11 +1446,14 @@ def cluster_face_tracks(
                     second_s = sim
         else:
             for ci, c in enumerate(core_clusters):
-                if c_i & c["member_set"]:
-                    continue
                 c_sim = _cosine(tr["vec"], c["centroid"])
+                if c_sim < min_centroid_sim:
+                    continue
                 top_m = sorted((_cosine(tr["vec"], norm_tracks[m]["vec"]) for m in c["members"][:24]), reverse=True)[:2]
                 m_sim = sum(top_m) / len(top_m) if top_m else c_sim
+                if c_i & c["member_set"]:
+                    if not (c_sim >= conflict_override_sim and m_sim >= conflict_override_sim):
+                        continue
                 sim = 0.60 * c_sim + 0.40 * m_sim
                 if sim > best_s:
                     second_s = best_s
@@ -1397,7 +1474,7 @@ def cluster_face_tracks(
                 and (not tr["is_monochrome"])
                 and (not tr["is_eyes_closed"])
                 and (not tr["is_occluded"])
-                and min_side >= 48.0
+                and min_side >= 36.0
                 and (qnorm is None or qnorm >= 17.5)
                 and tr["frontal_score"] >= 0.58
             )

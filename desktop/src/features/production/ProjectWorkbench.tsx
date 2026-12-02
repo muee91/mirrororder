@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { errorMessage, type ProjectSummary } from "../../api/host";
 import { DesktopClient } from "../../api/desktop";
 import type { AssistantSelection } from "../../api/production";
-import { ProjectTaskClient, canRetryTask } from "../../api/tasks";
+import { ProjectTaskClient, canCancelTask, canRetryTask, type ProjectTaskRecord } from "../../api/tasks";
 import { SyncTimelineClient } from "../../api/syncTimeline";
 import {
   listenXiaoJingVisibilityChanged, readXiaoJingWindowState, syncXiaoJingContext, toggleXiaoJingWindow,
@@ -189,6 +189,30 @@ function assistantSelectionSummary(selection: AssistantSelection): string {
   ].filter(Boolean).join(" · ");
 }
 
+function activeBackgroundTaskLabel(task: ProjectTaskRecord): string {
+  const done = typeof task.progress?.done === "number" ? task.progress.done : null;
+  const total = typeof task.progress?.total === "number" && task.progress.total > 0 ? task.progress.total : null;
+  const ratio = done !== null && total !== null ? ` ${done}/${total}` : "";
+  switch (task.type) {
+    case "align_recordings":
+      return "同期录音对轨中";
+    case "transcribe":
+      return `对白转写${ratio}`;
+    case "semantic_index":
+      return "索引更新中";
+    case "evidence_extract":
+      return `画面分析${ratio}`;
+    case "identity_index":
+      return `演员归类${ratio}`;
+    case "incremental_analyze":
+    case "prepare_project":
+    case "auto_resolve":
+      return "剧本整理中";
+    default:
+      return "后台整理中";
+  }
+}
+
 export function ProjectWorkbench({
   baseUrl, project, workspaceId = baseUrl, slateDraftSession, active = true, projectNavigation,
   pageRequest = null, externalXiaoJingAction, xiaojingWorkspace, onXiaoJingError,
@@ -213,6 +237,13 @@ export function ProjectWorkbench({
   const [returnPage, setReturnPage] = useState<ProductionPage | null>(null);
   const [evidence, setEvidence] = useState<{ selection: ProductionSelectionContext; snippet?: string } | null>(null);
   const [slateFocus, setSlateFocus] = useState<ProductionSelectionContext | null>(null);
+  const [takeFilterQuery, setTakeFilterQuery] = useState<{ text: string; key: number } | null>(null);
+  const [bgTaskNonce, setBgTaskNonce] = useState(0);
+  const [activeBackgroundTask, setActiveBackgroundTask] = useState<ProjectTaskRecord | null>(null);
+  const [alignBusy, setAlignBusy] = useState(false);
+  const [dismissedAttemptId, setDismissedAttemptId] = useState("");
+  const prevBgTaskTypeRef = useRef<string>("");
+  const bgTaskClient = useMemo(() => new ProjectTaskClient(baseUrl), [baseUrl]);
   const [slateVisited, setSlateVisited] = useState(false);
   const [command, setCommand] = useState<"start" | "cancel" | "">("");
   const [commandError, setCommandError] = useState("");
@@ -226,6 +257,37 @@ export function ProjectWorkbench({
   const handledXiaoJingAction = useRef<number | undefined>(undefined);
   const scheduleContextSync = useRef<(() => void) | null>(null);
   const { syncTimeline, snapshot, readError, refreshSyncTimeline } = useMulticamSyncGate(baseUrl, project.project_id, project.input_kind);
+
+  useEffect(() => {
+    const shouldCheckTasks = bgTaskNonce > 0
+      || (project.input_kind === "media-directory" && (syncTimeline.phase === "completed" || syncTimeline.phase === "running"));
+    if (!active || !shouldCheckTasks) {
+      setActiveBackgroundTask(null);
+      return;
+    }
+    let cancelled = false;
+    let timer: ReturnType<typeof globalThis.setTimeout> | null = null;
+    const poll = () => {
+      void bgTaskClient.list(project.project_id).then((tasks) => {
+        if (cancelled) return;
+        const running = tasks.find((row) => canCancelTask(row) && row.type !== "multicam_sync") ?? null;
+        const prevType = prevBgTaskTypeRef.current;
+        prevBgTaskTypeRef.current = running?.type ?? "";
+        setActiveBackgroundTask(running);
+        if (prevType === "align_recordings" && running?.type !== "align_recordings") {
+          void refreshSyncTimeline();
+        }
+        if (running) {
+          timer = globalThis.setTimeout(poll, 3000);
+        }
+      }).catch(() => undefined);
+    };
+    poll();
+    return () => {
+      cancelled = true;
+      if (timer !== null) globalThis.clearTimeout(timer);
+    };
+  }, [active, bgTaskClient, bgTaskNonce, project.input_kind, project.project_id, syncTimeline.phase]);
   const master = syncTimeline.ready ? syncTimeline : snapshot?.timeline ?? syncTimeline;
   const syncBlocked = project.input_kind === "media-directory" && !master.ready;
   const visiblePage = syncBlocked
@@ -351,7 +413,7 @@ export function ProjectWorkbench({
     const projectId = project.project_id;
     const task = syncTimeline.task;
     if (action === "start" && syncTimeline.phase === "running") return;
-    if (restart && master.ready && !globalThis.confirm("重新计算同步？现有交付文件保留在原版本。")) return;
+    if (restart && master.ready && !globalThis.confirm("要在草稿区重新计算全部视频同步吗？完成后才会替换当前母版，中途取消不影响现有同步与交付。")) return;
     commanding.current = true;
     setCommand(action);
     setCommandError("");
@@ -392,6 +454,27 @@ export function ProjectWorkbench({
   }
 
   function runMulticamSync(): void { void changeSyncTask("start", master.ready); }
+
+  const aligningRecordings = alignBusy || activeBackgroundTask?.type === "align_recordings";
+
+  async function runRecordingAlignment(): Promise<void> {
+    if (aligningRecordings || readError || !master.ready) return;
+    setAlignBusy(true);
+    setCommandError("");
+    try {
+      await bgTaskClient.submit(project.project_id, {
+        type: "align_recordings",
+        idempotencyKey: `desktop:align-recordings:${Date.now()}`,
+        actor: "desktop",
+      });
+      setBgTaskNonce((n) => n + 1);
+      onTaskChanged?.();
+    } catch (error) {
+      setCommandError(errorMessage(error));
+    } finally {
+      setAlignBusy(false);
+    }
+  }
 
   function focusTake(
     groupId: string,
@@ -562,17 +645,20 @@ export function ProjectWorkbench({
           {projectNavigation ?? <strong>{project.name || project.project_id}</strong>}
           {visiblePage.startsWith("sync-") ? (
             <nav className="workbench-subbar sync-workbench-subbar" aria-label="同步工作区" data-tauri-drag-region="no-drag">
-              <button type="button" className="workbench-subbar-link" aria-current={visiblePage === "sync-task" ? "page" : undefined} onClick={() => navigate("sync-task")}>同步任务</button>
+              {(!master.ready || syncTimeline.phase === "running" || visiblePage === "sync-task") ? (
+                <button type="button" className="workbench-subbar-link" aria-current={visiblePage === "sync-task" ? "page" : undefined} onClick={() => navigate("sync-task")}>同步任务</button>
+              ) : null}
               <button type="button" className="workbench-subbar-link" aria-current={visiblePage === "sync-inspect" ? "page" : undefined} disabled={!master.ready} title={master.ready ? "听看核对与漂移修正" : "同步完成后开放核对"} onClick={() => navigate("sync-inspect")}>同步核对</button>
               <button type="button" className="workbench-subbar-link" aria-current={visiblePage === "sync-delivery" ? "page" : undefined} disabled={!master.ready} title={master.ready ? "导出多轨同步母版与 NLE 工程" : "同步完成后开放导出"} onClick={() => navigate("sync-delivery")}>导出工程</button>
             </nav>
           ) : ["media-library", "takes", "media-binding"].includes(visiblePage) ? (
             <nav className="workbench-subbar material-workbench-subbar" aria-label="素材工作区" data-tauri-drag-region="no-drag">
-              {visiblePage === "media-library" ? <span className="professional-project-context-subtitle" aria-live="polite">素材库</span> : <>
+              {visiblePage === "media-binding" ? <>
                 <button type="button" className="workbench-subbar-link" onClick={() => navigate("media-library")}>← 返回素材库</button>
-                <span className="professional-project-context-subtitle" aria-live="polite">
-                  {visiblePage === "media-binding" ? "换盘重连" : "Take 镜次"}
-                </span>
+                <span className="professional-project-context-subtitle" aria-live="polite">换盘重连</span>
+              </> : <>
+                <button type="button" className="workbench-subbar-link" aria-current={visiblePage === "media-library" ? "page" : undefined} onClick={() => navigate("media-library")}>素材库</button>
+                <button type="button" className="workbench-subbar-link" aria-current={visiblePage === "takes" ? "page" : undefined} disabled={!master.ready} title={master.ready ? "按台词、场记与机位筛选全部 Take" : "同步完成后开放 Take 镜次"} onClick={() => navigate("takes")}>Take 镜次</button>
               </>}
             </nav>
           ) : visiblePage === "watch" || visiblePage === "timeline" ? (
@@ -590,7 +676,22 @@ export function ProjectWorkbench({
         </div>
         <div className="professional-project-tools" data-tauri-drag-region>
           <span data-tauri-drag-region="no-drag">
-            <SemanticSearchPalette active={active} baseUrl={baseUrl} projectId={project.project_id} onOpenEvidence={openEvidence} />
+            <SemanticSearchPalette
+              active={active}
+              baseUrl={baseUrl}
+              projectId={project.project_id}
+              onOpenEvidence={openEvidence}
+              onFocusTake={syncBlocked ? undefined : (groupId, clipId) => focusTake(groupId, "material", clipId)}
+              onFilterTakes={syncBlocked ? undefined : (text) => {
+                setTakeFilterQuery({ text, key: Date.now() });
+                setReturnPage(visiblePage);
+                navigate("takes");
+              }}
+              onTaskSubmitted={() => {
+                setBgTaskNonce((n) => n + 1);
+                onTaskChanged?.();
+              }}
+            />
           </span>
           <button type="button" ref={assistantToggle} className={`professional-assistant-toggle${assistantOpen ? " is-active" : ""}`} aria-expanded={assistantOpen}
             aria-keyshortcuts="Meta+J Control+J" data-tauri-drag-region="no-drag" onClick={toggleAssistant}>
@@ -598,11 +699,27 @@ export function ProjectWorkbench({
             <span>小镜</span>
             <kbd aria-hidden="true">{shortcut}</kbd>
           </button>
-          {(syncTimeline.phase === "running" || readError || commandError) ? (
-            <span className={`professional-task-indicator${readError || commandError ? " is-error" : ""}`} role="status">
+          {(syncTimeline.phase === "running" || activeBackgroundTask || readError || commandError) ? (
+            <button
+              type="button"
+              data-tauri-drag-region="no-drag"
+              className={`professional-task-indicator${readError || commandError ? " is-error" : ""}`}
+              role="status"
+              title="查看后台任务进度与管理"
+              onClick={() => {
+                if (onOpenStatus) onOpenStatus();
+                else navigate("sync-task");
+              }}
+            >
               <span className="professional-task-indicator-dot" aria-hidden="true" />
-              {readError || commandError ? "任务需处理" : "同步中"}
-            </span>
+              {readError || commandError
+                ? "任务需处理"
+                : syncTimeline.phase === "running"
+                  ? "同步中"
+                  : activeBackgroundTask
+                    ? activeBackgroundTaskLabel(activeBackgroundTask)
+                    : "运行中"}
+            </button>
           ) : null}
         </div>
       </header>
@@ -612,6 +729,18 @@ export function ProjectWorkbench({
           {snapshot ? ` 正在显示 ${new Date(snapshot.readAt).toLocaleString()} 确认的母版。` : ` ${readError}`}</span>
         <button type="button" className="secondary" onClick={() => void refreshSyncTimeline()}>重新读取</button>
       </div>}
+      {!readError && syncTimeline.ready && syncTimeline.latest_attempt && syncTimeline.latest_attempt.task_id !== dismissedAttemptId ? (
+        <div className="production-connection-notice" role="status">
+          <span>
+            {syncTimeline.latest_attempt.status === "cancelled"
+              ? "上次重算已取消，当前继续使用已确认的同步母版。"
+              : syncTimeline.latest_attempt.status === "interrupted"
+                ? "上次后台对轨被中断，当前视频同步母版未受影响。"
+                : "上次后台重算未完成，当前继续使用已确认的同步母版。"}
+          </span>
+          <button type="button" className="secondary" onClick={() => setDismissedAttemptId(syncTimeline.latest_attempt?.task_id ?? "")}>知道了</button>
+        </div>
+      ) : null}
       <div className={`project-production-layout${showModuleRail ? "" : " without-module-rail"}`}>
         {showModuleRail ? <nav className="project-module-rail" aria-label="制作区域">
           <ProjectModuleNavigation inputKind={project.input_kind}
@@ -641,12 +770,25 @@ export function ProjectWorkbench({
               onCancel={() => void changeSyncTask("cancel")}
               onRepair={() => navigate("media-binding")} onOpenStatus={onOpenStatus}
               onOpenDelivery={() => navigate("sync-delivery")}
+              onOpenTakes={master.ready ? () => navigate("takes") : undefined}
+              onTaskSubmitted={() => {
+                setBgTaskNonce((n) => n + 1);
+                onTaskChanged?.();
+              }}
               onInspect={master.ready ? () => navigate("sync-inspect") : undefined} />
           ) : null}
           {active && visiblePage === "sync-inspect" && master.ready ? (
-            <SyncInspectionWorkbench syncTimeline={master} baseUrl={syncTimeline.ready ? baseUrl : undefined} onInspectSelection={inspectSelection}
+            <SyncInspectionWorkbench syncTimeline={master} baseUrl={baseUrl} onInspectSelection={inspectSelection}
               initialInspector={inspectionStart}
-              onMulticamSync={runMulticamSync} showDelivery={false}
+              onMulticamSync={runMulticamSync}
+              onAlignRecordings={() => void runRecordingAlignment()}
+              aligningRecordings={aligningRecordings}
+              onOpenTakes={master.ready ? () => navigate("takes") : undefined}
+              onTaskSubmitted={() => {
+                setBgTaskNonce((n) => n + 1);
+                onTaskChanged?.();
+              }}
+              showDelivery={false}
               onTimelineUpdated={() => void refreshSyncTimeline()}
               onRepair={() => navigate("media-binding")}
               onOpenDelivery={() => navigate("sync-delivery")}
@@ -654,8 +796,14 @@ export function ProjectWorkbench({
           ) : null}
           {active && visiblePage === "sync-delivery" && master.ready ? (
             <SyncDeliveryWorkspace baseUrl={baseUrl} syncTimeline={master} canGenerate={syncTimeline.ready && !readError} onRepair={() => navigate("media-binding")}
+              onAlignRecordings={() => void runRecordingAlignment()}
+              aligningRecordings={aligningRecordings}
+              onTaskSubmitted={() => {
+                setBgTaskNonce((n) => n + 1);
+                onTaskChanged?.();
+              }}
               onInspect={syncTimeline.ready && master.recordings ? () => navigate("sync-inspect", "audio") : undefined}
-              onSyncTask={() => navigate("sync-task")} onOpenAssembly={() => navigate("timeline")} />
+              onSyncTask={() => navigate("sync-task")} />
           ) : null}
 
           {((active && area === "material") || slateVisited) ? (
@@ -682,6 +830,7 @@ export function ProjectWorkbench({
               onInspectSelection={inspectSelection}
               initialGroupId={currentSelection.groupId ?? null}
               initialClipId={currentSelection.clipId ?? null}
+              initialTakeQuery={takeFilterQuery}
               playbackFocus={currentSelection}
               onSelectionChange={(groupId, clipId) => updateSelection({ groupId, clipId })}
               onViewChange={(view, groupId) => {

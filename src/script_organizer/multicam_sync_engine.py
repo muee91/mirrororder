@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import importlib.util
 import json
 import os
@@ -534,6 +535,95 @@ def _refresh_analysis_reference(link: Path, target: Path) -> tuple[Path, str]:
         )
 
 
+def _collect_video_signature(roots: tuple[Path, ...]) -> tuple[set[Path], str]:
+    """Fingerprint every non-excluded video file across media roots for incremental sync reuse."""
+    entries: list[tuple[str, int, int]] = []
+    paths: set[Path] = set()
+    skip_dirs = {"交付", ".multicam-sync", "__pycache__", ".git", ".Trash"}
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if not d.startswith(".") and d not in skip_dirs and not d.startswith("MirrorOrder")
+            )
+            base = Path(dirpath)
+            for fname in sorted(filenames):
+                if fname.startswith("."):
+                    continue
+                candidate = base / fname
+                if candidate.suffix.lower() not in _MEDIA_SUFFIXES:
+                    continue
+                try:
+                    resolved = candidate.resolve(strict=True)
+                    stat = resolved.stat()
+                except OSError:
+                    continue
+                if resolved in paths:
+                    continue
+                paths.add(resolved)
+                entries.append((str(resolved), int(stat.st_size), int(stat.st_mtime_ns)))
+    entries.sort()
+    digest = hashlib.sha256(json.dumps(entries, ensure_ascii=False).encode("utf-8")).hexdigest()
+    return paths, digest
+
+
+_SYNC_ENGINE_VERSION = "multicam_sync.v2_per_clip_refine"
+
+
+def _can_reuse_synced_video_master(
+    *,
+    previous: dict[str, Any] | None,
+    work: Path,
+    config: ProjectConfig,
+    compress_gaps: bool,
+    camera_labels: dict[str, str],
+    media_role_summary: dict[str, int],
+    video_paths: set[Path],
+    video_sig: str,
+) -> bool:
+    """Return True when existing synced video master matches current video files verbatim."""
+    if not isinstance(previous, dict) or previous.get("status") != "completed":
+        return False
+    if previous.get("sync_engine_version") != _SYNC_ENGINE_VERSION:
+        return False
+    expected_gap = "common-video-gaps-compressed" if compress_gaps else "preserve-all-gaps"
+    if previous.get("gap_policy") != expected_gap:
+        return False
+    cam_det = previous.get("camera_detection") or {}
+    if list(cam_det.get("configured_patterns") or []) != sorted(config.camera_patterns):
+        return False
+    if dict(cam_det.get("manual_camera_labels") or {}) != dict(camera_labels):
+        return False
+    if int((previous.get("media_roles") or {}).get("excluded") or 0) != int(media_role_summary.get("excluded") or 0):
+        return False
+    fcpxml_str = str(previous.get("fcpxml") or "").strip()
+    media_base_str = str(previous.get("normalized_media_base") or "").strip()
+    days = previous.get("days") or []
+    if not fcpxml_str or not media_base_str or not days:
+        return False
+    if not Path(fcpxml_str).is_file() or not Path(media_base_str).is_dir():
+        return False
+    media_base = Path(media_base_str)
+    prev_paths: set[Path] = set()
+    for day in days:
+        raw_tsv = work / f"positions_{day}.tsv"
+        comp_tsv = work / f"positions_{day}_compressed.tsv"
+        if not raw_tsv.is_file() or not comp_tsv.is_file():
+            return False
+        if not previous.get("video_inventory_signature"):
+            with raw_tsv.open(newline="", encoding="utf-8") as handle:
+                for row in csv.DictReader(handle, delimiter="\t"):
+                    try:
+                        prev_paths.add((media_base / row["dir"] / row["file"]).resolve(strict=True))
+                    except (KeyError, OSError):
+                        return False
+    if previous.get("video_inventory_signature"):
+        return str(previous.get("video_inventory_signature")) == video_sig and bool(video_paths)
+    return bool(video_paths) and prev_paths == video_paths
+
+
 def run_multicam_sync(
     config: ProjectConfig,
     log: Callable[[str], None] | None = None,
@@ -563,36 +653,23 @@ def run_multicam_sync(
     work = config.output_dir / ".multicam-sync" / "work"
     stage = config.output_dir / ".multicam-sync" / "media-layout"
     report_dir = config.output_dir / "sync"
-    delivery_version = uuid4().hex
-    xml_delivery = roots[0] / "交付" / f"同步-{delivery_version}"
+    report_path = report_dir / "sync_report.json"
     project_runtime.mkdir(parents=True, exist_ok=True)
     engine, engine_source = _resolve_engine()
     engine_origin = _engine_origin(engine)
     script_dir = engine / "scripts"
     work.mkdir(parents=True, exist_ok=True)
     report_dir.mkdir(parents=True, exist_ok=True)
-    xml_delivery.mkdir(parents=True, exist_ok=False)
-    media_base, layout, export_base = _prepare_multiple_media_roots(
-        roots,
-        stage,
-        config.camera_patterns,
-    )
     check_cancelled()
     media_roles, camera_labels, media_role_summary = _sync_media_roles(config)
+    video_paths, video_sig = _collect_video_signature(roots)
 
-    def write_builder_config(out_name: str, output: Path = xml_delivery) -> None:
-        _write_config(
-            project_config,
-            media_base,
-            export_base,
-            work,
-            output,
-            config.name,
-            out_name,
-            config.camera_patterns,
-            media_roles,
-            camera_labels,
-        )
+    previous_report: dict[str, Any] | None = None
+    if report_path.exists():
+        loaded_prev = json.loads(report_path.read_text(encoding="utf-8"))
+        if not isinstance(loaded_prev, dict):
+            raise ValueError("已有同步报告无效，拒绝覆盖同步数据")
+        previous_report = loaded_prev
 
     def emit(text: str) -> None:
         if log:
@@ -613,229 +690,384 @@ def run_multicam_sync(
             cancel_requested=cancel_requested,
         )
 
-    write_builder_config("synchronized.fcpxml")
-    emit(f"素材对齐算法引擎：项目内第一方（{engine_origin}）")
-    emit(f"素材布局：{layout}")
-    if media_role_summary["excluded"]:
-        emit(f"辅助素材：{media_role_summary['excluded']} 条已标记为不参与同步")
-    if media_role_summary["camera_overrides"]:
-        emit(f"机位覆盖：{media_role_summary['camera_overrides']} 条人工机位标记")
-    emit("盘点素材与时间码")
-    update_progress(0, 1)
-    run_stage("make_index.py", [])
-    update_progress(1, 1)
-    emit("提取同步音频缓存")
-    workers = str(max(2, min(10, (os.cpu_count() or 4))))
-    run_stage("extract_parallel.py", [workers])
-    update_progress(2, 2)
-    check_cancelled()
-    days = _days_from_index(work)
-    camera_counts = _camera_counts_from_index(work)
-    emit("已识别机位：" + "、".join(f"{label} ({count})" for label, count in camera_counts.items() if label != "?"))
-    if camera_counts.get("?"):
-        emit(f"另有 {camera_counts['?']} 条视频未识别机位，单独显示在未分类轨道，不归入 A 机")
-    total_steps = 2 + len(days) * 3 + 3
-    update_progress(2, total_steps)
-    recording_local_paths: dict = {}
-    recording_inventory = discover_recordings(roots, output=config.output_dir, roles=media_roles, check_cancelled=check_cancelled, local_paths=recording_local_paths)
-    inventory_diagnostics = recording_diagnostics(recording_inventory)
-    for diagnostic in inventory_diagnostics:
-        emit(diagnostic["message"])
-    positions = []
-    for index, day in enumerate(days, start=1):
-        emit(f"音频互相关同步 {day}")
-        run_stage("sync.py", [day])
-        update_progress(2 + (index - 1) * 3 + 1, total_steps)
-        raw = work / f"positions_{day}.tsv"
-        if not raw.exists():
-            raise RuntimeError(f"同步结果缺失: {raw}")
-        compressed = work / f"positions_{day}_compressed.tsv"
-        if compress_gaps:
-            emit(f"压缩全机停机间隙 {day}")
-            run_stage("compress_gaps.py", [str(raw)])
-        else:
-            check_cancelled()
-            shutil.copyfile(raw, compressed)
-        update_progress(2 + (index - 1) * 3 + 2, total_steps)
-        if not compressed.exists():
-            raise RuntimeError(f"压缩后位置表缺失: {compressed}")
-        positions.append(compressed)
-
-    check_cancelled()
-    emit("生成标准 FCPXML 1.8 多机位时间线（相对素材路径）")
-    write_builder_config("synchronized.fcpxml")
-    run_stage("build_fcpxml.py", [])
-    update_progress(total_steps - 2, total_steps)
-    fcpxml = xml_delivery / "synchronized.fcpxml"
-    if not fcpxml.is_file():
-        raise RuntimeError("同步完成但 synchronized.fcpxml 未生成")
-    emit("校验 FCPXML 帧边界、素材引用与结构")
-    run_stage("validate_fcpxml.py", [str(fcpxml), str(fcpxml.parent)])
-    update_progress(total_steps - 1, total_steps)
-    check_cancelled()
-    analysis_path, analysis_reference_mode = _refresh_analysis_reference(
-        report_dir / "synchronized.fcpxml",
-        fcpxml,
+    reuse_video = _can_reuse_synced_video_master(
+        previous=previous_report,
+        work=work,
+        config=config,
+        compress_gaps=compress_gaps,
+        camera_labels=camera_labels,
+        media_role_summary=media_role_summary,
+        video_paths=video_paths,
+        video_sig=video_sig,
     )
+    has_published_master = bool(
+        previous_report
+        and previous_report.get("status") == "completed"
+        and (report_dir / "synchronized.fcpxml").is_file()
+    )
+    staging_work: Path | None = None
+    active_work = work
+    active_config = project_config
+    staged_delivery_dir: Path | None = None
+    committed = False
 
-    capcut = ""
-    capcut_draft = ""
-    capcut_draft_validation = ""
-    premiere = ""
-    if (script_dir / "build_capcut_fcpxml.py").is_file():
-        try:
-            emit("生成标准 FCPXML 1.8 剪映兼容时间线（相对素材路径）")
-            write_builder_config("synchronized_final.fcpxml")
-            run_stage("build_capcut_fcpxml.py", [])
-            capcut_path = xml_delivery / "synchronized_capcut.fcpxml"
-            if capcut_path.is_file():
-                run_stage("validate_fcpxml.py", [str(capcut_path), str(capcut_path.parent)])
-                capcut = str(capcut_path)
-        except ResourceCancelled:
-            raise
-        except Exception as error:
-            emit(f"剪映 / CapCut FCPXML 可选生成失败：{error}")
+    def _promote_staged_work(src_dir: Path, dst_dir: Path) -> None:
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        # Promote generated metadata and position tables atomically; keep shared audio cache intact.
+        for item in list(dst_dir.glob("positions_*.tsv")):
+            item.unlink(missing_ok=True)
+        for item in sorted(src_dir.iterdir()):
+            if item.name in {"audio", "recording-fingerprints"} or item.is_symlink():
+                continue
+            target = dst_dir / item.name
+            if item.is_file():
+                tmp_target = dst_dir / f".{item.name}.tmp.{os.getpid()}"
+                shutil.copy2(item, tmp_target)
+                os.replace(tmp_target, target)
 
-    if (script_dir / "build_capcut_draft_31.py").is_file():
-        try:
-            emit("生成剪映原生多机位草稿")
-            write_builder_config("synchronized.fcpxml")
-            run_stage("build_capcut_draft_31.py", [])
-            draft_path = xml_delivery / f"{config.name}_音频同步多机位_capcut_draft"
-            if draft_path.is_dir():
-                capcut_draft = str(draft_path)
-                emit("校验剪映多机位草稿结构")
-                run_stage("validate_capcut_draft.py", [str(draft_path), "--mode=raw"])
-                capcut_draft_validation = "passed"
-        except ResourceCancelled:
-            raise
-        except Exception as error:
-            capcut_draft_validation = f"failed: {error}"
-            emit(f"剪映多机位草稿可选生成或校验失败：{error}")
+    def _cleanup_staging() -> None:
+        if staging_work is not None and staging_work.exists():
+            for link_name in ("audio", "recording-fingerprints"):
+                link_path = staging_work / link_name
+                if link_path.is_symlink():
+                    try:
+                        link_path.unlink()
+                    except OSError:
+                        pass
+            shutil.rmtree(staging_work, ignore_errors=True)
+        if not committed and staged_delivery_dir is not None and staged_delivery_dir.exists():
+            shutil.rmtree(staged_delivery_dir, ignore_errors=True)
 
-    if (script_dir / "build_pr_xml.py").is_file():
-        try:
-            emit("生成 Premiere FCP7/xmeml v4 同步 XML")
-            write_builder_config("synchronized_premiere.xml")
-            run_stage("build_pr_xml.py", [])
-            premiere_path = xml_delivery / "synchronized_premiere.xml"
-            if premiere_path.is_file():
-                premiere = str(premiere_path)
-        except ResourceCancelled:
-            raise
-        except Exception as error:
-            emit(f"Premiere XML 可选生成失败：{error}")
-
-    check_cancelled()
-    report = {
-        "status": "completed",
-        "engine_source": "project-first-party",
-        "engine_origin": engine_origin,
-        "engine_execution": "in_place",
-        "external_skill_dependency": False,
-        "media_root": str(roots[0]),
-        "media_roots": [str(root) for root in roots],
-        "xml_delivery": str(xml_delivery),
-        "delivery_version": delivery_version,
-        "sync_task_id": sync_context[2] if sync_context else "",
-        "normalized_media_base": str(media_base),
-        "layout": layout,
-        "days": days,
-        "positions": [str(path) for path in positions],
-        "fcpxml": str(fcpxml),
-        "analysis_fcpxml": str(analysis_path),
-        "analysis_reference_mode": analysis_reference_mode,
-        "capcut_fcpxml": capcut,
-        "capcut_draft": capcut_draft,
-        "capcut_draft_validation": capcut_draft_validation,
-        "premiere_xml": premiere,
-        "media_reference_mode": "relative-to-xml",
-        "source_kind": "media-directory",
-        "gap_policy": "common-video-gaps-compressed" if compress_gaps else "preserve-all-gaps",
-        "camera_detection": {
-            "contract_version": "camera_detection.v2",
-            "conventional": list(ascii_uppercase),
-            "camera_clip_counts": camera_counts,
-            "unknown_camera": "?",
-            "video_only": True,
-            "configured_patterns": sorted(config.camera_patterns),
-            "manual_camera_labels": camera_labels,
-        },
-        "media_roles": {
-            **media_role_summary,
-            "paths_projected": False,
-            "identity": "media_id",
-        },
-        "project_promoted_to_fcpxml": False,
-    }
-    report["recording_inventory"] = recording_inventory
-    audio_diagnostics = inventory_diagnostics
-    report["diagnostics"] = audio_diagnostics
-    # A new video sync must not silently erase externally/manual confirmed audio.
-    # Retain its old revision verbatim; the consumer must reject stale authority.
-    report_path = report_dir / "sync_report.json"
-    if report_path.exists():
-        previous = json.loads(report_path.read_text(encoding="utf-8"))
-        if not isinstance(previous, dict):
-            raise ValueError("已有同步报告无效，拒绝覆盖录音证据")
-        if "recording_alignment" in previous:
-            report["recording_alignment"] = previous["recording_alignment"]
-    from .recording_auto_alignment import auto_align_recordings
-    prior_alignment = report.get("recording_alignment")
     try:
-        alignment, auto_diagnostics = auto_align_recordings(
-            inventory=recording_inventory, local_paths=recording_local_paths,
-            work=work, media_base=media_base, days=days, master=fcpxml, roots=roots,
-            context=sync_context, prior=prior_alignment, check_cancelled=check_cancelled, log=emit,
-        )
-        audio_diagnostics = auto_diagnostics + [
-                diagnostic for diagnostic in inventory_diagnostics
-                if diagnostic.get("code") not in {row.get("code") for row in auto_diagnostics}
-        ]
-    except (OSError, ValueError, KeyError, StopIteration) as error:
-        alignment = None
-        audio_diagnostics = [{"code": "waveform_alignment_unavailable", "message": "原录音波形自动对齐证据不足或解码失败，已保留旧摆位；不宣称完整录音交付。"}, *inventory_diagnostics]
-        emit("录音自动对齐未完成：" + type(error).__name__)
-    # A confirmation written while measuring must win; do not silently replace it.
-    if report_path.exists():
-        latest_alignment = json.loads(report_path.read_text(encoding="utf-8")).get("recording_alignment")
-        if latest_alignment != prior_alignment:
-            alignment = None
-            report["recording_alignment"] = latest_alignment
-            audio_diagnostics = [{"code": "recording_authority_changed", "message": "测量期间录音摆位已变化，保留最新确认，自动结果未写入。"}]
-    if alignment is not None:
-        report["recording_alignment"] = alignment
-        from .nle_delivery.sync_audio_delivery import embed_aligned_recordings_in_deliveries
+        if reuse_video and previous_report is not None:
+            emit("视频机位无变化，复用已同步视频轨并更新音轨与工程…")
+            update_progress(1, 3)
+            days = list(previous_report["days"])
+            media_base = Path(str(previous_report["normalized_media_base"]))
+            fcpxml = Path(str(previous_report["fcpxml"]))
+            xml_delivery = fcpxml.parent
+            delivery_version = str(previous_report.get("delivery_version") or xml_delivery.name)
+            layout = str(previous_report.get("layout") or "reused")
+            positions = [Path(p) for p in (previous_report.get("positions") or [])]
+            analysis_path = Path(str(previous_report.get("analysis_fcpxml") or (report_dir / "synchronized.fcpxml")))
+            analysis_reference_mode = str(previous_report.get("analysis_reference_mode") or "symlink")
+            capcut = str(previous_report.get("capcut_fcpxml") or "")
+            capcut_draft = str(previous_report.get("capcut_draft") or "")
+            capcut_draft_validation = str(previous_report.get("capcut_draft_validation") or "")
+            premiere = str(previous_report.get("premiere_xml") or "")
+            camera_counts = dict((previous_report.get("camera_detection") or {}).get("camera_clip_counts") or {})
+            total_steps = 3
+            recording_local_paths: dict = {}
+            recording_inventory = discover_recordings(
+                roots,
+                output=config.output_dir,
+                roles=media_roles,
+                check_cancelled=check_cancelled,
+                local_paths=recording_local_paths,
+            )
+            inventory_diagnostics = recording_diagnostics(recording_inventory)
+            for diagnostic in inventory_diagnostics:
+                emit(diagnostic["message"])
+            update_progress(2, 3)
+        else:
+            delivery_version = uuid4().hex
+            xml_delivery = roots[0] / "交付" / f"同步-{delivery_version}"
+            xml_delivery.mkdir(parents=True, exist_ok=False)
+            staged_delivery_dir = xml_delivery
+            if has_published_master:
+                # Shadow staging: never mutate the active published master work/ until commit succeeds.
+                staging_work = project_runtime / f"work-staging-{delivery_version[:12]}"
+                staging_work.mkdir(parents=True, exist_ok=True)
+                for shared_cache in ("audio", "recording-fingerprints"):
+                    src_cache = work / shared_cache
+                    if src_cache.is_dir():
+                        try:
+                            (staging_work / shared_cache).symlink_to(src_cache)
+                        except OSError:
+                            pass
+                src_clocks = work / "recording_reference_clocks.json"
+                if src_clocks.is_file():
+                    shutil.copy2(src_clocks, staging_work / "recording_reference_clocks.json")
+                active_work = staging_work
+                active_config = staging_work / "config.json"
 
-        embedded = embed_aligned_recordings_in_deliveries(
-            fcpxml=fcpxml,
-            capcut_fcpxml=Path(capcut) if capcut else None,
-            premiere_xml=Path(premiere) if premiere else None,
-            alignment=alignment,
-            local_paths=recording_local_paths,
-            inventory=recording_inventory,
-            roots=roots,
-        )
-        report["audio_delivery_embedded"] = embedded
-        if embedded.get("fcpxml"):
-            emit(f"已将 {embedded['placement_count']} 段对齐原 WAV 写入同步交付工程并重新校验")
-            run_stage("validate_fcpxml.py", [str(fcpxml), str(fcpxml.parent)])
+            media_base, layout, export_base = _prepare_multiple_media_roots(
+                roots,
+                stage,
+                config.camera_patterns,
+            )
+
+            def write_builder_config(out_name: str, output: Path = xml_delivery) -> None:
+                _write_config(
+                    active_config,
+                    media_base,
+                    export_base,
+                    active_work,
+                    output,
+                    config.name,
+                    out_name,
+                    config.camera_patterns,
+                    media_roles,
+                    camera_labels,
+                )
+
+            def run_staged(script: str, args: list[str]) -> str:
+                check_cancelled()
+                return _run(
+                    script_dir,
+                    script,
+                    args,
+                    emit,
+                    config_path=active_config,
+                    cancel_requested=cancel_requested,
+                )
+
+            write_builder_config("synchronized.fcpxml")
+            emit(f"素材对齐算法引擎：项目内第一方（{engine_origin}）")
+            emit(f"素材布局：{layout}")
+            if media_role_summary["excluded"]:
+                emit(f"辅助素材：{media_role_summary['excluded']} 条已标记为不参与同步")
+            if media_role_summary["camera_overrides"]:
+                emit(f"机位覆盖：{media_role_summary['camera_overrides']} 条人工机位标记")
+            emit("盘点素材与时间码")
+            update_progress(0, 1)
+            run_staged("make_index.py", [])
+            update_progress(1, 1)
+            emit("提取同步音频缓存")
+            workers = str(max(2, min(10, (os.cpu_count() or 4))))
+            run_staged("extract_parallel.py", [workers])
+            update_progress(2, 2)
+            check_cancelled()
+            days = _days_from_index(active_work)
+            camera_counts = _camera_counts_from_index(active_work)
+            emit("已识别机位：" + "、".join(f"{label} ({count})" for label, count in camera_counts.items() if label != "?"))
+            if camera_counts.get("?"):
+                emit(f"另有 {camera_counts['?']} 条视频未识别机位，单独显示在未分类轨道，不归入 A 机")
+            total_steps = 2 + len(days) * 3 + 3
+            update_progress(2, total_steps)
+            recording_local_paths = {}
+            recording_inventory = discover_recordings(roots, output=config.output_dir, roles=media_roles, check_cancelled=check_cancelled, local_paths=recording_local_paths)
+            inventory_diagnostics = recording_diagnostics(recording_inventory)
+            for diagnostic in inventory_diagnostics:
+                emit(diagnostic["message"])
+            positions = []
+            for index, day in enumerate(days, start=1):
+                emit(f"音频互相关同步 {day}")
+                run_staged("sync.py", [day])
+                update_progress(2 + (index - 1) * 3 + 1, total_steps)
+                raw = active_work / f"positions_{day}.tsv"
+                if not raw.exists():
+                    raise RuntimeError(f"同步结果缺失: {raw}")
+                compressed = active_work / f"positions_{day}_compressed.tsv"
+                if compress_gaps:
+                    emit(f"压缩全机停机间隙 {day}")
+                    run_staged("compress_gaps.py", [str(raw)])
+                else:
+                    check_cancelled()
+                    shutil.copyfile(raw, compressed)
+                update_progress(2 + (index - 1) * 3 + 2, total_steps)
+                if not compressed.exists():
+                    raise RuntimeError(f"压缩后位置表缺失: {compressed}")
+                positions.append(work / compressed.name)
+
+            check_cancelled()
+            emit("生成标准 FCPXML 1.8 多机位时间线（相对素材路径）")
+            write_builder_config("synchronized.fcpxml")
+            run_staged("build_fcpxml.py", [])
+            update_progress(total_steps - 2, total_steps)
+            fcpxml = xml_delivery / "synchronized.fcpxml"
+            if not fcpxml.is_file():
+                raise RuntimeError("同步完成但 synchronized.fcpxml 未生成")
+            emit("校验 FCPXML 帧边界、素材引用与结构")
+            run_staged("validate_fcpxml.py", [str(fcpxml), str(fcpxml.parent)])
+            update_progress(total_steps - 1, total_steps)
+            check_cancelled()
+            analysis_path = report_dir / "synchronized.fcpxml"
+            analysis_reference_mode = "pending"
+
+            capcut = ""
+            capcut_draft = ""
+            capcut_draft_validation = ""
+            premiere = ""
+            if (script_dir / "build_capcut_fcpxml.py").is_file():
+                try:
+                    emit("生成标准 FCPXML 1.8 剪映兼容时间线（相对素材路径）")
+                    write_builder_config("synchronized_final.fcpxml")
+                    run_staged("build_capcut_fcpxml.py", [])
+                    capcut_path = xml_delivery / "synchronized_capcut.fcpxml"
+                    if capcut_path.is_file():
+                        run_staged("validate_fcpxml.py", [str(capcut_path), str(capcut_path.parent)])
+                        capcut = str(capcut_path)
+                except ResourceCancelled:
+                    raise
+                except Exception as error:
+                    emit(f"剪映 / CapCut FCPXML 可选生成失败：{error}")
+
+            if (script_dir / "build_capcut_draft_31.py").is_file():
+                try:
+                    emit("生成剪映原生多机位草稿")
+                    write_builder_config("synchronized.fcpxml")
+                    run_staged("build_capcut_draft_31.py", [])
+                    draft_path = xml_delivery / f"{config.name}_音频同步多机位_capcut_draft"
+                    if draft_path.is_dir():
+                        capcut_draft = str(draft_path)
+                        emit("校验剪映多机位草稿结构")
+                        run_staged("validate_capcut_draft.py", [str(draft_path), "--mode=raw"])
+                        capcut_draft_validation = "passed"
+                except ResourceCancelled:
+                    raise
+                except Exception as error:
+                    capcut_draft_validation = f"failed: {error}"
+                    emit(f"剪映多机位草稿可选生成或校验失败：{error}")
+
+            if (script_dir / "build_pr_xml.py").is_file():
+                try:
+                    emit("生成 Premiere FCP7/xmeml v4 同步 XML")
+                    write_builder_config("synchronized_premiere.xml")
+                    run_staged("build_pr_xml.py", [])
+                    premiere_path = xml_delivery / "synchronized_premiere.xml"
+                    if premiere_path.is_file():
+                        premiere = str(premiere_path)
+                except ResourceCancelled:
+                    raise
+                except Exception as error:
+                    emit(f"Premiere XML 可选生成失败：{error}")
+
+        check_cancelled()
+        report = {
+            "status": "completed",
+            "sync_engine_version": _SYNC_ENGINE_VERSION,
+            "engine_source": "project-first-party",
+            "engine_origin": engine_origin,
+            "engine_execution": "staged_atomic" if staging_work is not None else "in_place",
+            "external_skill_dependency": False,
+            "media_root": str(roots[0]),
+            "media_roots": [str(root) for root in roots],
+            "video_inventory_signature": video_sig,
+            "video_reused": reuse_video,
+            "xml_delivery": str(xml_delivery),
+            "delivery_version": delivery_version,
+            "sync_task_id": sync_context[2] if sync_context else "",
+            "normalized_media_base": str(media_base),
+            "layout": layout,
+            "days": days,
+            "positions": [str(path) for path in positions],
+            "fcpxml": str(fcpxml),
+            "analysis_fcpxml": str(analysis_path),
+            "analysis_reference_mode": analysis_reference_mode,
+            "capcut_fcpxml": capcut,
+            "capcut_draft": capcut_draft,
+            "capcut_draft_validation": capcut_draft_validation,
+            "premiere_xml": premiere,
+            "media_reference_mode": "relative-to-xml",
+            "source_kind": "media-directory",
+            "gap_policy": "common-video-gaps-compressed" if compress_gaps else "preserve-all-gaps",
+            "camera_detection": {
+                "contract_version": "camera_detection.v2",
+                "conventional": list(ascii_uppercase),
+                "camera_clip_counts": camera_counts,
+                "unknown_camera": "?",
+                "video_only": True,
+                "configured_patterns": sorted(config.camera_patterns),
+                "manual_camera_labels": camera_labels,
+            },
+            "media_roles": {
+                **media_role_summary,
+                "paths_projected": False,
+                "identity": "media_id",
+            },
+            "project_promoted_to_fcpxml": False,
+        }
+        report["recording_inventory"] = recording_inventory
+        audio_diagnostics = inventory_diagnostics
+        report["diagnostics"] = audio_diagnostics
+        # A new video sync must not silently erase externally/manual confirmed audio.
+        # Retain its old revision verbatim; the consumer must reject stale authority.
+        report_path = report_dir / "sync_report.json"
+        if report_path.exists():
+            previous = json.loads(report_path.read_text(encoding="utf-8"))
+            if not isinstance(previous, dict):
+                raise ValueError("已有同步报告无效，拒绝覆盖录音证据")
+            if "recording_alignment" in previous:
+                report["recording_alignment"] = previous["recording_alignment"]
+        from .recording_auto_alignment import auto_align_recordings
+        prior_alignment = report.get("recording_alignment")
+        try:
+            alignment, auto_diagnostics = auto_align_recordings(
+                inventory=recording_inventory, local_paths=recording_local_paths,
+                work=active_work, media_base=media_base, days=days, master=fcpxml, roots=roots,
+                context=sync_context, prior=prior_alignment, check_cancelled=check_cancelled, log=emit,
+            )
+            audio_diagnostics = auto_diagnostics + [
+                    diagnostic for diagnostic in inventory_diagnostics
+                    if diagnostic.get("code") not in {row.get("code") for row in auto_diagnostics}
+            ]
+        except (OSError, ValueError, KeyError, StopIteration) as error:
+            alignment = None
+            audio_diagnostics = [{"code": "waveform_alignment_unavailable", "message": "原录音波形自动对齐证据不足或解码失败，已保留旧摆位；不宣称完整录音交付。"}, *inventory_diagnostics]
+            emit("录音自动对齐未完成：" + type(error).__name__)
+        # A confirmation written while measuring must win; do not silently replace it.
+        if report_path.exists():
+            latest_alignment = json.loads(report_path.read_text(encoding="utf-8")).get("recording_alignment")
+            if latest_alignment != prior_alignment:
+                alignment = None
+                report["recording_alignment"] = latest_alignment
+                audio_diagnostics = [{"code": "recording_authority_changed", "message": "测量期间录音摆位已变化，保留最新确认，自动结果未写入。"}]
+        if alignment is not None:
+            report["recording_alignment"] = alignment
+            from .nle_delivery.sync_audio_delivery import embed_aligned_recordings_in_deliveries, write_recording_audit_csv
+            from .timebase import fcpxml_project_timebase
+
+            embedded = embed_aligned_recordings_in_deliveries(
+                fcpxml=fcpxml,
+                capcut_fcpxml=Path(capcut) if capcut else None,
+                premiere_xml=Path(premiere) if premiere else None,
+                alignment=alignment,
+                local_paths=recording_local_paths,
+                inventory=recording_inventory,
+                roots=roots,
+            )
+            report["audio_delivery_embedded"] = embedded
+            tb_info = fcpxml_project_timebase(fcpxml)
+            fps_val = (
+                float(tb_info["numerator"]) / float(tb_info["denominator"])
+                if tb_info.get("status") == "confirmed"
+                else None
+            )
+            audit_summary = write_recording_audit_csv(
+                fcpxml.parent,
+                alignment=alignment,
+                inventory=recording_inventory,
+                fps=fps_val,
+            )
+            if audit_summary is not None:
+                report["recording_audit_summary"] = audit_summary
+            if embedded.get("fcpxml"):
+                emit(f"已将 {embedded['placement_count']} 段对齐原 WAV 写入同步交付工程并重新校验")
+                _run(script_dir, "validate_fcpxml.py", [str(fcpxml), str(fcpxml.parent)], emit, config_path=active_config, cancel_requested=cancel_requested)
+            if embedded.get("capcut_fcpxml") and capcut:
+                _run(script_dir, "validate_fcpxml.py", [capcut, str(Path(capcut).parent)], emit, config_path=active_config, cancel_requested=cancel_requested)
+
+        check_cancelled()
+        # Atomic publication commit: promote staged work -> work, refresh analysis_fcpxml, commit sync_report.json
+        if staging_work is not None:
+            _promote_staged_work(staging_work, work)
+        if not reuse_video or (alignment is not None and (report.get("audio_delivery_embedded") or {}).get("fcpxml")):
             analysis_path, analysis_reference_mode = _refresh_analysis_reference(
                 report_dir / "synchronized.fcpxml",
                 fcpxml,
             )
             report["analysis_fcpxml"] = str(analysis_path)
             report["analysis_reference_mode"] = analysis_reference_mode
-        if embedded.get("capcut_fcpxml") and capcut:
-            run_stage("validate_fcpxml.py", [capcut, str(Path(capcut).parent)])
-    report["diagnostics"] = audio_diagnostics
-    for diagnostic in audio_diagnostics:
-        emit(diagnostic["message"])
-    check_cancelled()
-    _atomic_json(report_path, report)
-    check_cancelled()
-    update_progress(total_steps, total_steps)
-    return report
+        report["diagnostics"] = audio_diagnostics
+        for diagnostic in audio_diagnostics:
+            emit(diagnostic["message"])
+        _atomic_json(report_path, report)
+        committed = True
+        update_progress(total_steps, total_steps)
+        return report
+    finally:
+        _cleanup_staging()
 
 
 def run_recording_alignment_only(
@@ -846,6 +1078,7 @@ def run_recording_alignment_only(
     *,
     workspace_id: str = "",
     project_id: str = "",
+    sync_task_id: str = "",
 ) -> dict[str, Any]:
     """Discover and align independent WAV recordings onto an already-synced video master.
 
@@ -886,7 +1119,7 @@ def run_recording_alignment_only(
     media_base_raw = str(report.get("normalized_media_base", "") or "")
     fcpxml_raw = str(report.get("fcpxml", "") or "")
     days = [str(day) for day in (report.get("days") or []) if str(day).strip()]
-    sync_task_id = str(report.get("sync_task_id", "") or "")
+    effective_sync_task_id = str(sync_task_id or report.get("sync_task_id", "") or "").strip()
     if not work.is_dir() or not media_base_raw or not fcpxml_raw or not days:
         raise ValueError("缺少既有同步缓存（work / master FCPXML），请重新运行完整多机位同步。")
     media_base = Path(media_base_raw)
@@ -930,7 +1163,7 @@ def run_recording_alignment_only(
 
     prior_alignment = report.get("recording_alignment")
     resolved_project_id = str(project_id or getattr(config, "project_id", "") or "").strip()
-    sync_context = (workspace_id, resolved_project_id, sync_task_id) if (workspace_id and resolved_project_id and sync_task_id) else None
+    sync_context = (workspace_id, resolved_project_id, effective_sync_task_id) if (workspace_id and resolved_project_id and effective_sync_task_id) else None
     try:
         alignment, auto_diagnostics = auto_align_recordings(
             inventory=recording_inventory,
@@ -944,6 +1177,7 @@ def run_recording_alignment_only(
             prior=prior_alignment,
             check_cancelled=check_cancelled,
             log=emit,
+            allow_replace_automatic=True,
         )
         audio_diagnostics = auto_diagnostics + [
             diagnostic
@@ -965,32 +1199,61 @@ def run_recording_alignment_only(
     placed_count = 0
     aligned_files = 0
     if alignment is not None:
+        if effective_sync_task_id:
+            report["sync_task_id"] = effective_sync_task_id
         report["recording_alignment"] = alignment
         placed_rows = alignment.get("placements") or []
         placed_count = len(placed_rows)
         aligned_files = len({str(p.get("media_id", "")) for p in placed_rows if isinstance(p, dict) and p.get("media_id")})
-        from .nle_delivery.sync_audio_delivery import embed_aligned_recordings_in_deliveries
+        from .nle_delivery.sync_audio_delivery import embed_aligned_recordings_in_deliveries, write_recording_audit_csv
+        from .timebase import fcpxml_project_timebase
 
-        capcut = str(report.get("capcut_fcpxml", "") or "")
-        premiere = str(report.get("premiere_xml", "") or "")
-        embedded = embed_aligned_recordings_in_deliveries(
-            fcpxml=fcpxml,
-            capcut_fcpxml=Path(capcut) if capcut else None,
-            premiere_xml=Path(premiere) if premiere else None,
-            alignment=alignment,
-            local_paths=recording_local_paths,
-            inventory=recording_inventory,
-            roots=roots,
+        tb_info = fcpxml_project_timebase(fcpxml)
+        fps_val = (
+            float(tb_info["numerator"]) / float(tb_info["denominator"])
+            if tb_info.get("status") == "confirmed"
+            else None
         )
-        report["audio_delivery_embedded"] = embedded
-        if embedded.get("fcpxml"):
-            emit(f"已将 {embedded['placement_count']} 段对齐原 WAV 写入同步交付工程")
-            analysis_path, analysis_reference_mode = _refresh_analysis_reference(
-                report_dir / "synchronized.fcpxml",
-                fcpxml,
+        immutable_delivery = (fcpxml.parent / "delivery_receipt.json").is_file()
+        if immutable_delivery:
+            audit_summary = write_recording_audit_csv(
+                report_dir,
+                alignment=alignment,
+                inventory=recording_inventory,
+                fps=fps_val,
             )
-            report["analysis_fcpxml"] = str(analysis_path)
-            report["analysis_reference_mode"] = analysis_reference_mode
+            if audit_summary is not None:
+                report["recording_audit_summary"] = audit_summary
+            emit("已完成新版独立录音对轨（原有已交付版本目录保持不变，可在「导出工程」一键生成新版交付文件）")
+        else:
+            capcut = str(report.get("capcut_fcpxml", "") or "")
+            premiere = str(report.get("premiere_xml", "") or "")
+            embedded = embed_aligned_recordings_in_deliveries(
+                fcpxml=fcpxml,
+                capcut_fcpxml=Path(capcut) if capcut else None,
+                premiere_xml=Path(premiere) if premiere else None,
+                alignment=alignment,
+                local_paths=recording_local_paths,
+                inventory=recording_inventory,
+                roots=roots,
+            )
+            report["audio_delivery_embedded"] = embedded
+            audit_summary = write_recording_audit_csv(
+                fcpxml.parent,
+                alignment=alignment,
+                inventory=recording_inventory,
+                fps=fps_val,
+            )
+            if audit_summary is not None:
+                report["recording_audit_summary"] = audit_summary
+            if embedded.get("fcpxml"):
+                emit(f"已将 {embedded['placement_count']} 段对齐原 WAV 写入同步交付工程")
+                analysis_path, analysis_reference_mode = _refresh_analysis_reference(
+                    report_dir / "synchronized.fcpxml",
+                    fcpxml,
+                )
+                report["analysis_fcpxml"] = str(analysis_path)
+                report["analysis_reference_mode"] = analysis_reference_mode
 
     report["diagnostics"] = audio_diagnostics
     for diagnostic in audio_diagnostics:

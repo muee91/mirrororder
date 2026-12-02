@@ -9,6 +9,7 @@ export interface ProductionSelectionContext {
   mediaId?: string;
   recordId?: string;
   sourceRange?: { start: number; end?: number; basis: "source" | "take" };
+  masterTc?: string;
   returnPage?: ProductionPage;
   scriptSegmentId?: string;
   timelineClipId?: string;

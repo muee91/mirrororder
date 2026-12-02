@@ -451,12 +451,14 @@ def install_identity_api_runtime() -> None:
                         raise web_server.ApiError(web_server.HTTPStatus.BAD_REQUEST, "identity_id 不能为空")
                     try:
                         disposition = body.get("disposition")
+                        raw_confirmed = body.get("confirmed")
                         row = _library(project).update(
                             identity_id,
                             label=str(body.get("label", "") or ""),
                             role_name=str(body.get("role_name", "") or ""),
                             disposition=str(disposition) if disposition is not None else None,
                             merge_same_role=bool(body.get("merge_same_role", False)),
+                            confirmed=bool(raw_confirmed) if raw_confirmed is not None else None,
                         )
                     except KeyError as error:
                         raise web_server.ApiError(web_server.HTTPStatus.NOT_FOUND, "identity 不存在") from error
@@ -585,10 +587,12 @@ def install_identity_api_runtime() -> None:
                     if not isinstance(raw_ids, list):
                         raise web_server.ApiError(web_server.HTTPStatus.BAD_REQUEST, "identity_ids 必须是数组")
                     try:
+                        raw_confirmed = body.get("confirmed")
                         rows = _library(project).set_disposition_batch(
                             [str(v or "") for v in raw_ids],
                             disposition=str(body.get("disposition", "") or ""),
                             role_name=str(body.get("role_name", "") or ""),
+                            confirmed=bool(raw_confirmed) if raw_confirmed is not None else None,
                         )
                     except ValueError as error:
                         raise web_server.ApiError(web_server.HTTPStatus.BAD_REQUEST, str(error)) from error

@@ -81,17 +81,23 @@ _STATUS_ALIASES = {
 _SYSTEM_INSTRUCTION = (
     "你是短剧片场纸质场记照片的结构化提取器。只转录照片上肉眼可见的事实，"
     "不要猜测、不要补造剧本位置。返回严格 JSON 数组，不要 Markdown 代码块，不要解释文字。"
-    "每个元素必须包含字段：episode(整数或null)、scene(字符串)、shot(字符串)、take(字符串)、"
-    "status(只能是 usable/partial/ng/unmarked 之一，照片未标注用 unmarked)、"
-    "note(字符串)、confidence(0 到 1 之间的数字)。"
+    "每个元素必须包含字段：episode(整数或null，若场号写成如'10-2'则episode=10、scene='10-2')、"
+    "scene(字符串，空白沿用上一行场号)、shot(字符串，空白沿用上一行镜号)、take(字符串)、"
+    "status(只能是 usable/partial/ng/unmarked 之一；整行全✓用 usable，全✗用 ng，各机位有✓有✗用 partial，未标注用 unmarked)、"
+    "note(字符串，简洁记录景别、各机位对错与拍摄内容/备注)、confidence(0 到 1 之间的数字)。"
+    "如果表头和行内标有各机位卷号与素材号（例如表头 A003/B003/C003/D001、行内 001 或 004↓005），"
+    "请额外输出可选字段 camera_clips 对象，把卷号与素材号拼成规范格式（如 {\"A\":\"A003C004-005\",\"B\":\"B003C004-005\",\"C\":\"C003C004-005\"}）；无素材号则省略。"
 )
 
 _PDF_SYSTEM_INSTRUCTION = (
     "你是短剧片场 PDF 或照片场记的结构化提取器。只转录场记文字或图片上肉眼可见的事实，"
     "不要猜测、不要补造剧本位置。返回严格 JSON 数组，不要 Markdown 代码块，不要解释文字。"
-    "每个元素必须包含字段：episode(整数或null)、scene(字符串)、shot(字符串)、take(字符串)、"
-    "status(只能是 usable/partial/ng/unmarked 之一，未标注用 unmarked)、"
-    "note(字符串)、confidence(0 到 1 之间的数字)。"
+    "每个元素必须包含字段：episode(整数或null，若场号写成如'10-2'则episode=10、scene='10-2')、"
+    "scene(字符串，空白沿用上一行场号)、shot(字符串，空白沿用上一行镜号)、take(字符串)、"
+    "status(只能是 usable/partial/ng/unmarked 之一；全✓用 usable，全✗用 ng，部分✓用 partial，未标注用 unmarked)、"
+    "note(字符串，简洁记录景别、各机位对错与拍摄内容/备注)、confidence(0 到 1 之间的数字)。"
+    "若表头和行内有各机位卷号与素材号（如 A003 + 001 或 004↓005），"
+    "请额外输出可选字段 camera_clips 对象（如 {\"A\":\"A003C004-005\",\"B\":\"B003C004-005\"}）；无素材号则省略。"
 )
 
 
@@ -185,6 +191,20 @@ def _as_confidence(value: object) -> float:
     return max(0.0, min(1.0, number))
 
 
+def _as_camera_clips(value: object) -> dict[str, str]:
+    if not isinstance(value, dict):
+        return {}
+    cleaned: dict[str, str] = {}
+    for raw_key, raw_val in value.items():
+        if len(cleaned) >= 8:
+            break
+        cam = re.sub(r"[^A-Za-z0-9]", "", str(raw_key or "").strip()).upper()[:4]
+        clip_ref = _as_text(raw_val, 48).replace("↓", "-").replace("～", "-").replace("~", "-").replace("—", "-")
+        if cam and clip_ref:
+            cleaned[cam] = clip_ref
+    return cleaned
+
+
 def normalize_candidate_rows(raw_rows: object, page_label: str = "1") -> list[dict[str, Any]]:
     """Clean untrusted VLM output into a bounded, authority-free row list."""
     if not isinstance(raw_rows, (list, tuple)):
@@ -200,20 +220,22 @@ def normalize_candidate_rows(raw_rows: object, page_label: str = "1") -> list[di
         status = _STATUS_ALIASES.get(raw_status, "unmarked")
         if status not in _STATUS_VALUES:
             status = "unmarked"
-        rows.append(
-            {
-                "page": page,
-                "row": len(rows) + 1,
-                "episode": _as_episode(item.get("episode")),
-                "scene": _as_text(item.get("scene"), 120),
-                "shot": _as_text(item.get("shot"), 120),
-                "take": _as_text(item.get("take"), 60),
-                "status": status,
-                "note": _as_text(item.get("note"), 600),
-                "confidence": _as_confidence(item.get("confidence")),
-                "authority": False,
-            }
-        )
+        row: dict[str, Any] = {
+            "page": page,
+            "row": len(rows) + 1,
+            "episode": _as_episode(item.get("episode")),
+            "scene": _as_text(item.get("scene"), 120),
+            "shot": _as_text(item.get("shot"), 120),
+            "take": _as_text(item.get("take"), 60),
+            "status": status,
+            "note": _as_text(item.get("note"), 600),
+            "confidence": _as_confidence(item.get("confidence")),
+            "authority": False,
+        }
+        camera_clips = _as_camera_clips(item.get("camera_clips"))
+        if camera_clips:
+            row["camera_clips"] = camera_clips
+        rows.append(row)
     return rows
 
 

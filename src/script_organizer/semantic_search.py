@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import math
+from pathlib import Path
 from typing import Any, Sequence
 
 from .config import ProjectConfig
@@ -187,6 +189,53 @@ class SemanticSearcher:
 
         mode = "selection" if selection else "hybrid" if vector_rows and keyword_rows else "vector" if vector_rows else "keyword"
         summary = self.store.summary(self.project_id)
+        total_groups = 0
+        groups_by_id: dict[str, dict[str, Any]] = {}
+        project_fps = 25.0
+        output_dir = getattr(self.config, "output_dir", None)
+        if output_dir:
+            try:
+                from .semantic_index import _format_master_tc
+                from .timebase import fcpxml_project_timebase, timebase_fps
+
+                sync_file = Path(output_dir) / "sync" / "synchronized.fcpxml"
+                if sync_file.is_file():
+                    tb = fcpxml_project_timebase(sync_file)
+                    if tb.get("status") == "confirmed":
+                        project_fps = timebase_fps(tb, 25.0)
+                material_index_path = Path(output_dir) / "material_index.json"
+                if material_index_path.is_file():
+                    raw_index = json.loads(material_index_path.read_text(encoding="utf-8"))
+                    if isinstance(raw_index, dict) and isinstance(raw_index.get("groups"), list):
+                        total_groups = len(raw_index["groups"])
+                        for grp in raw_index["groups"]:
+                            if isinstance(grp, dict) and grp.get("group_id"):
+                                groups_by_id[str(grp["group_id"])] = grp
+                # Backfill master_tc for any previously indexed results lacking timeline coordinates.
+                for item in results:
+                    meta = item.get("metadata")
+                    if not isinstance(meta, dict) or meta.get("master_tc"):
+                        continue
+                    gid = str(item.get("group_id") or "")
+                    grp = groups_by_id.get(gid)
+                    if grp is None:
+                        continue
+                    cid = str(item.get("clip_id") or "")
+                    member = next(
+                        (m for m in grp.get("members", []) if isinstance(m, dict) and str(m.get("clip_id") or "") == cid),
+                        None,
+                    ) if cid else None
+                    base_start = float((member or grp).get("timeline_start", grp.get("start", 0)) or 0)
+                    rel_offset = float(item.get("start", 0) or 0)
+                    if meta.get("time_basis") == "source" and member is not None:
+                        rel_offset = max(0.0, rel_offset - float(member.get("source_start", 0) or 0))
+                    m_time = max(0.0, base_start + rel_offset)
+                    meta["master_time"] = round(m_time, 3)
+                    meta["master_tc"] = _format_master_tc(m_time, project_fps)
+                    meta["fps"] = project_fps
+            except (OSError, ValueError, TypeError):
+                total_groups = 0
+        matched_takes = len({str(row.get("group_id") or "") for row in results if str(row.get("group_id") or "")})
         return {
             "contract": SEMANTIC_SEARCH_CONTRACT,
             "query": text,
@@ -194,9 +243,12 @@ class SemanticSearcher:
             "results": results,
             "summary": {
                 "returned": len(results),
+                "matched_takes": matched_takes,
                 "documents": int(summary.get("documents", 0) or 0),
                 "vectors": int(summary.get("vectors", 0) or 0),
                 "sources": summary.get("sources", {}),
+                "speech_groups": int(summary.get("speech_groups", 0) or 0),
+                "total_groups": total_groups,
                 "fts": bool(summary.get("fts", False)),
                 "vector_available": bool(vector_rows),
             },

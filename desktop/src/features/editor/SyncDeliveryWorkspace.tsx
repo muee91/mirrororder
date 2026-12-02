@@ -9,6 +9,7 @@ import {
   type SyncEnrichedDeliveryManifest,
 } from "../../api/syncTimeline";
 import { PlatformClient } from "../../api/platform";
+import { ProjectTaskClient, type ProjectTaskRecord } from "../../api/tasks";
 import "./sync-delivery-workspace.css";
 
 interface Props {
@@ -17,7 +18,9 @@ interface Props {
   onInspect?: () => void;
   onSyncTask: () => void;
   onRepair?: () => void;
-  onOpenAssembly?: () => void;
+  onAlignRecordings?: () => void;
+  aligningRecordings?: boolean;
+  onTaskSubmitted?: () => void;
   canGenerate?: boolean;
 }
 
@@ -28,7 +31,17 @@ const TARGET_HELP: Record<string, string> = {
   jianying: "国内剪映专业版 FCPXML 兼容路径，Windows/macOS 均需验收",
 };
 
-export function SyncDeliveryWorkspace({ baseUrl, syncTimeline, onInspect, onSyncTask, onRepair, onOpenAssembly, canGenerate = true }: Props) {
+export function SyncDeliveryWorkspace({
+  baseUrl,
+  syncTimeline,
+  onInspect,
+  onSyncTask,
+  onRepair,
+  onAlignRecordings,
+  aligningRecordings = false,
+  onTaskSubmitted,
+  canGenerate = true,
+}: Props) {
   const [manifest, setManifest] = useState<SyncDeliveryArtifacts | null>(null);
   const [error, setError] = useState("");
   const [selectedTarget, setSelectedTarget] = useState("davinci");
@@ -40,8 +53,32 @@ export function SyncDeliveryWorkspace({ baseUrl, syncTimeline, onInspect, onSync
   const [enrichedBusy, setEnrichedBusy] = useState(false);
   const [enrichedError, setEnrichedError] = useState("");
   const [enrichedManifest, setEnrichedManifest] = useState<SyncEnrichedDeliveryManifest | null>(null);
+  const [asrBusy, setAsrBusy] = useState(false);
+  const [asrTask, setAsrTask] = useState<ProjectTaskRecord | null>(null);
+  const [asrError, setAsrError] = useState("");
   const platform = useMemo(() => new PlatformClient(), []);
   const client = useMemo(() => new SyncTimelineClient(baseUrl), [baseUrl]);
+  const taskClient = useMemo(() => new ProjectTaskClient(baseUrl), [baseUrl]);
+
+  async function startBackgroundTranscribe() {
+    if (!canGenerate || asrBusy) return;
+    setAsrBusy(true);
+    setAsrError("");
+    try {
+      const created = await taskClient.submit(syncTimeline.project_id, {
+        type: "transcribe",
+        targets: { scope: "project_takes" },
+        idempotencyKey: `desktop:delivery-transcribe:${Date.now()}`,
+        actor: "desktop",
+      });
+      setAsrTask(created);
+      onTaskSubmitted?.();
+    } catch (reason) {
+      setAsrError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setAsrBusy(false);
+    }
+  }
 
   useEffect(() => {
     if (!syncTimeline.ready) {
@@ -144,6 +181,7 @@ export function SyncDeliveryWorkspace({ baseUrl, syncTimeline, onInspect, onSync
   }
 
   const item = manifest?.artifacts.find(artifact => artifact.target === selectedTarget) ?? manifest?.artifacts[0];
+  const fcpxmlArtifact = manifest?.artifacts.find(artifact => artifact.target === "final-cut") ?? null;
   const running = item?.task?.status === "queued" || item?.task?.status === "running";
   const syncVersion = manifest?.sync_version || syncTimeline.task?.task_id;
   const recordingStatus = syncRecordingStatusLabel(syncTimeline);
@@ -160,11 +198,21 @@ export function SyncDeliveryWorkspace({ baseUrl, syncTimeline, onInspect, onSync
             <h1>导出同步工程</h1>
             <p>选择剪辑软件。导入工程后，检查机位切换和音轨。</p>
           </div>
+          {manifest?.recording_audit_csv_path ? (
+            <button
+              type="button"
+              className="secondary"
+              disabled={!isTauri() || Boolean(busyTarget)}
+              onClick={() => void revealArtifact(manifest.recording_audit_csv_path!, "recording-audit-csv")}
+            >
+              {busyTarget === "recording-audit-csv" ? "打开中…" : "打开 录音复核.csv"}
+            </button>
+          ) : null}
         </header>
 
         <dl className="sync-delivery-summary">
           <div><dt>母版版本</dt><dd>{syncVersion ? <code title={syncVersion}>{syncVersion.slice(0, 12)}</code> : "待确认"}</dd></div>
-          <div><dt>偏移 / 录音版</dt><dd><code>r{manifest?.offset_revision ?? syncTimeline.offset_revision ?? 0}</code> / <code>r{manifest?.recording_alignment_revision ?? syncTimeline.recordings?.alignment_revision ?? 0}</code></dd></div>
+          <div><dt>修正版本</dt><dd><code>r{manifest?.offset_revision ?? syncTimeline.offset_revision ?? 0}</code></dd></div>
           <div><dt>机位</dt><dd>{syncTimeline.cameras.join(" / ") || "待确认"}</dd></div>
           <div><dt>时间基</dt><dd>{frameRate}</dd></div>
         </dl>
@@ -192,8 +240,15 @@ export function SyncDeliveryWorkspace({ baseUrl, syncTimeline, onInspect, onSync
         )}
 
         {["unconfirmed", "partial"].includes(recordingStatus.state) && <div className="sync-delivery-recordings">
-          <span>独立录音 · {recordingStatus.label}</span>
-          {onInspect && <button type="button" className="secondary" onClick={onInspect}>去核对录音</button>}
+          <span>音轨 · {recordingStatus.label}</span>
+          <div className="sync-delivery-recordings-actions">
+            {onAlignRecordings && (
+              <button type="button" className="secondary" disabled={aligningRecordings} onClick={onAlignRecordings}>
+                {aligningRecordings ? "对轨中…" : "重新自动对轨"}
+              </button>
+            )}
+            {onInspect && <button type="button" className="secondary" onClick={onInspect}>去核对音轨</button>}
+          </div>
         </div>}
         {error && <div className="sync-delivery-error" role="alert"><span>{error}</span>
           <button type="button" className="secondary" onClick={() => setLastRequest(value => value + 1)}>重新读取</button>
@@ -236,7 +291,7 @@ export function SyncDeliveryWorkspace({ baseUrl, syncTimeline, onInspect, onSync
                   </dd>
                 </div>
               )}
-              {item.details?.audio_segments !== undefined && <div><dt>独立同期声</dt><dd>{item.details.audio_segments ? `${item.details.audio_segments} 段` : "尚未确认上轨"}</dd></div>}
+              {item.details?.audio_segments !== undefined && <div><dt>外录音轨</dt><dd>{item.details.audio_segments ? `${item.details.audio_segments} 段` : "无"}</dd></div>}
               {item.details?.camera_audio_tracks !== undefined && <div><dt>机内音轨</dt><dd>{item.details.camera_audio_tracks} 条</dd></div>}
             </dl>
 
@@ -259,22 +314,53 @@ export function SyncDeliveryWorkspace({ baseUrl, syncTimeline, onInspect, onSync
               {item.task?.error && !item.available && <p className="sync-delivery-error" role="alert">{item.task.error}</p>}
             </div>
 
+            {item.target === "davinci" && fcpxmlArtifact && (
+              <div className="sync-delivery-fast-card" aria-label="DaVinci Resolve 极速 FCPXML 导入">
+                <div className="sync-delivery-fast-head">
+                  <div>
+                    <strong>推荐 · 标准 FCPXML 极速导入（1 秒出文件）</strong>
+                    <p>保留全部机位画面与各自机内声、原生多机位及独立原 WAV；在 Resolve 菜单「文件 → 导入 → 时间线」选择即可秒开。</p>
+                  </div>
+                  <div className="sync-delivery-fast-actions">
+                    {fcpxmlArtifact.available && !fcpxmlArtifact.stale ? (
+                      <button
+                        type="button"
+                        disabled={!isTauri() || Boolean(busyTarget)}
+                        onClick={() => void revealArtifact(fcpxmlArtifact.local_path, "davinci-fcpxml")}
+                      >
+                        {busyTarget === "davinci-fcpxml" ? "打开中…" : "显示 FCPXML（导入达芬奇）"}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={!canGenerate || !manifest.ready || Boolean(busyTarget) || manifest.rebuild_task?.status === "queued" || manifest.rebuild_task?.status === "running"}
+                        onClick={() => void rebuildStandard(["final-cut"])}
+                      >
+                        {busyTarget === "final-cut" ? "生成中…" : fcpxmlArtifact.stale ? "生成新版 FCPXML" : "生成 FCPXML"}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
             <div className="sync-delivery-actions">
               {item.target === "davinci" ? (
                 <>
                   {(!item.available || item.stale) && (
                     <button type="button"
+                      className={fcpxmlArtifact ? "secondary" : undefined}
                       disabled={!canGenerate || !manifest.ready || !isTauri() || running || Boolean(busyTarget)}
                       onClick={() => void createResolveDelivery()}>
-                      {running || busyTarget === "davinci" ? "生成中…" : item.stale ? "按当前修正版重新生成 Resolve 工程" : item.task?.error ? "重试 Resolve 交付" : "在 Resolve 生成"}
+                      {running || busyTarget === "davinci" ? "生成中…" : item.stale ? "按当前修正版重新生成 Resolve 工程 (.drp)" : item.task?.error ? "重试 Resolve 交付 (.drp)" : "在 Resolve 生成原生 .drp"}
                     </button>
                   )}
                   {item.available && (
-                    <button type="button" className={item.stale ? "secondary" : undefined}
+                    <button type="button" className="secondary"
                       disabled={!isTauri() || Boolean(busyTarget)}
                       aria-label={`显示 ${item.label} ${item.stale ? "旧版文件" : "工程文件"}`}
                       onClick={() => void revealArtifact(item.local_path, item.target)}>
-                      {busyTarget === item.target ? "打开中…" : item.stale ? "显示旧版文件" : "显示工程文件"}
+                      {busyTarget === item.target ? "打开中…" : item.stale ? "显示旧版 .drp" : "显示 .drp 工程文件"}
                     </button>
                   )}
                 </>
@@ -302,6 +388,29 @@ export function SyncDeliveryWorkspace({ baseUrl, syncTimeline, onInspect, onSync
             </div>
           </section>
         </div> : !error && <p className="sync-delivery-loading" role="status">{manifest ? "当前版本暂无可列出的文件。" : "正在查找工程文件…"}</p>}
+
+        {manifest?.ready ? (
+          <section className="sync-delivery-asr-strip" aria-label="后台准备对白检索">
+            <div className="sync-delivery-asr-copy">
+              <strong>导出后顺手准备「剪辑中搜素材」</strong>
+              <span>
+                {(syncTimeline.recordings?.placements?.length ?? 0) > 0
+                  ? "优先用刚对齐好的清晰无线麦 WAV 在后台转写全部 Take，不阻塞开剪；完成后按 ⌘K 搜台词直接复制母版 TC 跳回剪辑软件。"
+                  : "后台静默转写全部 Take 对白，不阻塞开剪；完成后按 ⌘K 搜台词直接复制母版 TC 跳回剪辑软件。"}
+              </span>
+              {asrError ? <span className="sync-delivery-error" role="alert">{asrError}</span> : null}
+              {asrTask ? <span className="sync-delivery-asr-status" role="status">{asrTask.message || "已提交后台转写，边转边可在 ⌘K 搜索。"}</span> : null}
+            </div>
+            <button
+              type="button"
+              className="secondary"
+              disabled={!canGenerate || asrBusy || asrTask?.status === "queued" || asrTask?.status === "running"}
+              onClick={() => void startBackgroundTranscribe()}
+            >
+              {asrBusy ? "提交中…" : asrTask ? "后台转写已启动" : "后台转写对白"}
+            </button>
+          </section>
+        ) : null}
 
         <details className="sync-enriched-pack-details">
           <summary>
@@ -348,13 +457,6 @@ export function SyncDeliveryWorkspace({ baseUrl, syncTimeline, onInspect, onSync
             ) : null}
           </section>
         </details>
-
-        {onOpenAssembly ? (
-          <div className="sync-delivery-assembly-bridge">
-            <span>以上用于导出原始多机位同步工程；若已在镜序完成选片并需要按剧本生成粗剪顺片，可前往「粗剪组接」。</span>
-            <button type="button" className="secondary" onClick={onOpenAssembly}>前往粗剪组接</button>
-          </div>
-        ) : null}
       </div>
     </section>
   );

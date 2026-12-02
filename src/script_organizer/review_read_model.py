@@ -537,6 +537,62 @@ def build_review_read_model(
     automation_revision = str(automation_payload.get("analysis_revision", "") or "")
     automation_stale = bool(automation_revision and analysis_revision and automation_revision != analysis_revision)
     take_groups: list[dict[str, Any]] = []
+    transcript_dir = getattr(getattr(project, "config", None), "transcript_dir", None)
+    transcript_store = None
+    if transcript_dir is not None and Path(transcript_dir).is_dir():
+        from .transcript import TranscriptStore, slice_transcript as _slice_transcript
+        from .models import Clip as _TranscriptClip
+
+        transcript_store = TranscriptStore(transcript_dir, create=False)
+    else:
+        _slice_transcript = None
+        _TranscriptClip = None
+    _asr_camera_rank = {"B": 0, "C": 1, "A": 2}
+    _cached_transcript_memo: dict[str, Any] = {}
+
+    def _cached_take_transcript(group_row: dict[str, Any]) -> str:
+        if transcript_store is None or _slice_transcript is None or _TranscriptClip is None:
+            return ""
+        members = [m for m in _as_list(group_row.get("members")) if isinstance(m, dict)]
+        members.sort(
+            key=lambda item: (
+                _asr_camera_rank.get(str(item.get("camera", "") or "").upper(), 9),
+                -float(item.get("duration", 0) or 0),
+                str(item.get("clip_id", "") or ""),
+            )
+        )
+        for member in members:
+            media_id = str(member.get("media_id", "") or "")
+            clip_id = str(member.get("clip_id", "") or "")
+            media_path = str(member.get("media_path", "") or "")
+            memo_key = media_id or clip_id or media_path
+            if not memo_key:
+                continue
+            if memo_key not in _cached_transcript_memo:
+                probe = _TranscriptClip(
+                    clip_id=clip_id,
+                    name=str(member.get("name", "") or ""),
+                    camera=str(member.get("camera", "") or ""),
+                    media_path=media_path,
+                    timeline_start=0,
+                    timeline_end=0,
+                    duration=0,
+                    exists=False,
+                    media_id=media_id,
+                )
+                _cached_transcript_memo[memo_key] = transcript_store.load(probe, require_identity=True)
+            cached = _cached_transcript_memo[memo_key]
+            if cached is None or cached.error:
+                continue
+            sliced = _slice_transcript(
+                cached,
+                _float(member.get("source_start"), 0.0),
+                _float(member["source_end"]) if member.get("source_end") is not None else None,
+            )
+            text = str(sliced.text or "").strip()
+            if text:
+                return text
+        return ""
 
     for group in groups:
         group_id = str(group.get("group_id", "") or "")
@@ -591,6 +647,12 @@ def build_review_read_model(
             (candidate.get("transcript_text", "") for candidate in candidates if candidate.get("transcript_text")),
             "",
         )
+        transcript_source = "candidate" if transcript else "none"
+        if not transcript:
+            cached_text = _cached_take_transcript(group)
+            if cached_text:
+                transcript = cached_text
+                transcript_source = "asr_cache"
         identity = people(group_id)
         take_groups.append(
             {
@@ -604,7 +666,7 @@ def build_review_read_model(
                 "duration": _float(group.get("duration"), 0.0),
                 "cameras": [str(item) for item in _as_list(group.get("cameras")) if str(item)],
                 "angles": angles,
-                "transcript": {"text": transcript, "source": "candidate" if transcript else "none"},
+                "transcript": {"text": transcript, "source": transcript_source},
                 "people": {
                     "faces": list(_as_list(_as_dict(identity).get("face"))),
                     "speakers": list(_as_list(_as_dict(identity).get("speaker"))),
