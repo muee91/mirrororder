@@ -75,6 +75,23 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
 fi
 
 if [[ "${SKIP_BUILD}" -eq 0 ]]; then
+  if [[ -z "${MIRRORORDER_PORTABLE_PYTHON_ROOT:-}" && -d "/Applications/${APP_NAME}/Contents/Resources/mirrororder-python" ]]; then
+    export MIRRORORDER_PORTABLE_PYTHON_ROOT="/Applications/${APP_NAME}/Contents/Resources/mirrororder-python"
+  fi
+  if [[ -z "${MIRRORORDER_MEDIA_TOOLS_ROOT:-}" && -d "/Applications/${APP_NAME}/Contents/Resources/mirrororder-tools" ]]; then
+    export MIRRORORDER_MEDIA_TOOLS_ROOT="/Applications/${APP_NAME}/Contents/Resources/mirrororder-tools"
+  fi
+  if [[ -f "/Applications/${APP_NAME}/Contents/Resources/mirrororder-runtime/mirrororder-runtime-manifest.json" ]]; then
+    _MANIFEST="/Applications/${APP_NAME}/Contents/Resources/mirrororder-runtime/mirrororder-runtime-manifest.json"
+    if [[ -z "${MIRRORORDER_MEDIA_TOOLS_SOURCE:-}" ]]; then
+      MIRRORORDER_MEDIA_TOOLS_SOURCE="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["tools"]["source"])' "${_MANIFEST}" 2>/dev/null || true)"
+      export MIRRORORDER_MEDIA_TOOLS_SOURCE
+    fi
+    if [[ -z "${MIRRORORDER_MEDIA_TOOLS_LICENSE:-}" ]]; then
+      MIRRORORDER_MEDIA_TOOLS_LICENSE="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["tools"]["license_classification"])' "${_MANIFEST}" 2>/dev/null || true)"
+      export MIRRORORDER_MEDIA_TOOLS_LICENSE
+    fi
+  fi
   echo "=== Building macOS .app bundle ==="
   npm --prefix "${DESKTOP_DIR}" run tauri -- build --bundles app
   if [[ ! -d "${BUNDLE_APP}" ]]; then
