@@ -139,8 +139,45 @@ class DeviceTaskManager:
             return {"version": 1, "tasks": []}
         return {"version": 1, "tasks": [task for task in raw["tasks"] if isinstance(task, dict)]}
 
+    @staticmethod
+    def _prune_device_tasks(
+        tasks: list[dict[str, Any]],
+        *,
+        max_terminal: int = 100,
+        max_logs_per_task: int = 200,
+    ) -> list[dict[str, Any]]:
+        if not tasks:
+            return []
+        for task in tasks:
+            logs = task.get("logs")
+            if isinstance(logs, list) and len(logs) > max_logs_per_task:
+                task["logs"] = logs[-max_logs_per_task:]
+        keep_indices: set[int] = set()
+        latest_completed_by_type: dict[str, int] = {}
+        resolve_completed: list[int] = []
+        terminal_indices: list[int] = []
+        for idx, task in enumerate(tasks):
+            status = str(task.get("status", "") or "")
+            if status in {"queued", "running"}:
+                keep_indices.add(idx)
+                continue
+            terminal_indices.append(idx)
+            if status == "completed":
+                ttype = str(task.get("type", "") or "")
+                if ttype == "resolve_delivery":
+                    resolve_completed.append(idx)
+                elif ttype:
+                    latest_completed_by_type[ttype] = idx
+        keep_indices.update(latest_completed_by_type.values())
+        keep_indices.update(resolve_completed[-3:])
+        if max_terminal > 0:
+            keep_indices.update(terminal_indices[-max_terminal:])
+        return [tasks[idx] for idx in sorted(keep_indices)]
+
     def _save(self, payload: dict[str, Any]) -> None:
-        _write_json(self.path, {"version": 1, "tasks": payload.get("tasks", [])})
+        raw_tasks = payload.get("tasks")
+        tasks = self._prune_device_tasks([t for t in raw_tasks if isinstance(t, dict)]) if isinstance(raw_tasks, list) else []
+        _write_json(self.path, {"version": 1, "tasks": tasks})
 
     @staticmethod
     def _task(payload: dict[str, Any], task_id: str) -> dict[str, Any]:

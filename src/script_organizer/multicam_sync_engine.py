@@ -483,6 +483,77 @@ def _sync_media_roles(config: ProjectConfig) -> tuple[dict[str, dict[str, str]],
     }
 
 
+def sync_cache_root(output_dir: Path) -> Path:
+    return output_dir.parent / "cache" / "multicam-sync"
+
+
+def _resolve_sync_cache_subdir(
+    output_dir: Path,
+    name: str,
+    *,
+    for_write: bool = False,
+) -> Path:
+    canonical = sync_cache_root(output_dir) / name
+    legacy = output_dir / ".multicam-sync" / "work" / name
+    if for_write:
+        if legacy.exists() and not legacy.is_symlink() and not canonical.exists():
+            canonical.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.replace(legacy, canonical)
+            except OSError:
+                return canonical
+        return canonical
+    if canonical.exists():
+        return canonical
+    if legacy.exists():
+        return legacy
+    return canonical
+
+
+def resolve_sync_audio_dir(output_dir: Path, *, for_write: bool = False) -> Path:
+    return _resolve_sync_cache_subdir(output_dir, "audio", for_write=for_write)
+
+
+def resolve_recording_fingerprints_dir(output_dir: Path, *, for_write: bool = False) -> Path:
+    return _resolve_sync_cache_subdir(output_dir, "recording-fingerprints", for_write=for_write)
+
+
+def purge_sync_audio_cache(config: ProjectConfig) -> dict[str, Any]:
+    """Remove rebuildable sync audio/fingerprint caches while keeping sync master intact."""
+    output_dir = config.output_dir
+    targets = [
+        sync_cache_root(output_dir) / "audio",
+        sync_cache_root(output_dir) / "recording-fingerprints",
+        output_dir / ".multicam-sync" / "work" / "audio",
+        output_dir / ".multicam-sync" / "work" / "recording-fingerprints",
+    ]
+    reclaimed = 0
+    removed: list[str] = []
+    for target in targets:
+        if not target.exists() and not target.is_symlink():
+            continue
+        if target.is_symlink():
+            target.unlink(missing_ok=True)
+            removed.append(str(target))
+            continue
+        for root, _, files in os.walk(target):
+            for fname in files:
+                try:
+                    reclaimed += (Path(root) / fname).stat().st_size
+                except OSError:
+                    pass
+        shutil.rmtree(target, ignore_errors=True)
+        removed.append(str(target))
+    cache_root = sync_cache_root(output_dir)
+    if cache_root.is_dir() and not any(cache_root.iterdir()):
+        cache_root.rmdir()
+    return {
+        "reclaimed_bytes": reclaimed,
+        "removed_paths": removed,
+        "kept_sync_master": True,
+    }
+
+
 def _write_config(
     config_path: Path,
     base: Path,
@@ -494,6 +565,7 @@ def _write_config(
     camera_patterns: dict[str, str] | None = None,
     media_roles: dict[str, dict[str, str]] | None = None,
     camera_labels: list[str] | None = None,
+    audio_cache: Path | None = None,
 ) -> None:
     payload = {
         "BASE": str(base),
@@ -508,6 +580,8 @@ def _write_config(
             "camera_labels": list(camera_labels or []),
         },
     }
+    if audio_cache is not None:
+        payload["AUDIO_CACHE"] = str(audio_cache)
     config_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -797,6 +871,9 @@ def run_multicam_sync(
                 config.camera_patterns,
             )
 
+            audio_cache_dir = resolve_sync_audio_dir(config.output_dir, for_write=True)
+            resolve_recording_fingerprints_dir(config.output_dir, for_write=True)
+
             def write_builder_config(out_name: str, output: Path = xml_delivery) -> None:
                 _write_config(
                     active_config,
@@ -809,6 +886,7 @@ def run_multicam_sync(
                     config.camera_patterns,
                     media_roles,
                     camera_labels,
+                    audio_cache=audio_cache_dir,
                 )
 
             def run_staged(script: str, args: list[str]) -> str:

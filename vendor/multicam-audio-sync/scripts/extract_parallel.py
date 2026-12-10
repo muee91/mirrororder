@@ -13,7 +13,8 @@ from project_config import get_config
 def extract_one(row):
     id_, day_, cam_, dir_, fname = row.split("\t")
     cfg = _CFG
-    out = f"{cfg.WORK}/audio/{id_}.f32"
+    audio_dir = cfg.AUDIO_CACHE or f"{cfg.WORK}/audio"
+    out = f"{audio_dir}/{id_}.f32"
     if os.path.exists(out) and os.path.getsize(out) > 0:
         return (id_, "cached")
     src = os.path.join(cfg.BASE, dir_, fname)
@@ -38,7 +39,8 @@ def extract_one(row):
 _CFG = get_config()
 if __name__ == "__main__":
     WORK = _CFG.WORK or "/tmp/syncwork"
-    os.makedirs(f"{WORK}/audio", exist_ok=True)
+    AUDIO_CACHE = _CFG.AUDIO_CACHE or f"{WORK}/audio"
+    os.makedirs(AUDIO_CACHE, exist_ok=True)
     rows = [l.rstrip("\n") for l in open(f"{WORK}/index.tsv") if l.strip()]
     nproc = int(sys.argv[1]) if len(sys.argv) > 1 else 10
     fails = 0

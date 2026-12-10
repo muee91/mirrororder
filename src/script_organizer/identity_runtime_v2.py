@@ -82,10 +82,9 @@ _RUNTIME_PACKAGES = {
 
 
 def _application_support_root() -> Path:
-    override = os.environ.get("MIRRORORDER_DATA_DIR", "").strip()
-    if override:
-        return Path(override).expanduser().resolve()
-    return Path.home() / "Library" / "Application Support" / "MirrorOrder"
+    from .device_runtime_settings import application_support_root
+
+    return application_support_root()
 
 
 def identity_model_root() -> Path:

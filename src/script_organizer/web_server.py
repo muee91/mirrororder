@@ -1150,11 +1150,30 @@ def make_handler(service: WorkspaceService, web_root: Path):
                 result = service.registry.delete(project_id, str(payload.get("confirm_project_id", "")))
                 current_service = getattr(service, "current", service)
                 current_service._projects.pop(project_id, None)
-                DeviceMediaStore().remove_project(current_service.workspace.workspace_id, project_id)
-                WorkspaceDatabase(current_service.workspace.workspace_id).remove_project(project_id)
+                workspace_id = current_service.workspace.workspace_id
+                DeviceMediaStore().remove_project(workspace_id, project_id)
+                WorkspaceDatabase(workspace_id).remove_project(project_id)
+                from .media_identity import device_state_dir
+                from .nle_delivery.resolve_delivery import remove_project_deliveries
+                from .paper_pdf_drafts import remove_project_paper_drafts
+
+                remove_project_deliveries(workspace_id, project_id)
+                remove_project_paper_drafts(device_state_dir(), workspace_id, project_id)
                 self._send_json(result)
                 return
             project = service.project(project_id)
+            if rest == ["cache", "purge"]:
+                self._local_only()
+                active = [
+                    task for task in service.tasks.list(project_id)
+                    if task.get("status") in {"queued", "running"}
+                ]
+                if active:
+                    raise ApiError(HTTPStatus.CONFLICT, "当前项目仍有后台任务运行，请等待完成或取消后再清理缓存")
+                from .multicam_sync_engine import purge_sync_audio_cache
+
+                self._send_json(purge_sync_audio_cache(project.config))
+                return
             if rest == ["slate-source"]:
                 self._local_only()
                 payload = _body(self, max_bytes=64 * 1024 * 1024)

@@ -224,8 +224,10 @@ def suggest_recording_near_playhead(
     win_lo_sec = max(0.0, center_sec - window_seconds)
     win_hi_sec = center_sec + window_seconds
 
+    from .multicam_sync_engine import resolve_sync_audio_dir
+
     work = output_dir / ".multicam-sync" / "work"
-    audio_dir = work / "audio"
+    audio_dir = resolve_sync_audio_dir(output_dir)
     days = [str(d) for d in (report.get("days") or []) if str(d)]
     clocks_path = work / "recording_reference_clocks.json"
     clocks = {}
@@ -262,6 +264,8 @@ def suggest_recording_near_playhead(
             if clip_end < win_lo_sec or clip_start > win_hi_sec:
                 continue
             f32_path = audio_dir / f"{r['id']}.f32"
+            if not f32_path.is_file():
+                f32_path = work / "audio" / f"{r['id']}.f32"
             if not f32_path.is_file():
                 continue
             refs_checked += 1

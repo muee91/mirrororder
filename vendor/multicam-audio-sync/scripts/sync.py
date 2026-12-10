@@ -21,6 +21,7 @@ from project_config import get_config
 cfg = get_config()
 SR = 8000          # correlation sample rate (decimated from 16k cache)
 WORK = cfg.WORK or "/tmp/syncwork"
+AUDIO_CACHE = cfg.AUDIO_CACHE or f"{WORK}/audio"
 CAND_MARGIN = 140.0   # 候选窗口：TC 先验 ± margin 秒
 MAX_DRIFT_PPM = 200e-6  # 物理晶振漂移上界 ±200 ppm（约 ±0.72s/小时）
 
@@ -104,10 +105,13 @@ def load_data():
     return df
 
 def load_audio(id_):
-    p = f"{WORK}/audio/{id_}.f32"
-    if not os.path.exists(p):
-        return None
-    return np.fromfile(p, dtype=np.float32)
+    p = f"{AUDIO_CACHE}/{id_}.f32"
+    if os.path.exists(p):
+        return np.fromfile(p, dtype=np.float32)
+    legacy = f"{WORK}/audio/{id_}.f32"
+    if os.path.exists(legacy):
+        return np.fromfile(legacy, dtype=np.float32)
+    return None
 
 def decimate(x, factor=2):
     return x[::factor]

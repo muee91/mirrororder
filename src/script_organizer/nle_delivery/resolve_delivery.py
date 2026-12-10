@@ -48,6 +48,74 @@ def _request_path(request_id: str) -> Path:
     return _root() / "requests" / f"{checked}.json"
 
 
+def remove_project_deliveries(workspace_id: str, project_id: str) -> None:
+    if not workspace_id or not project_id:
+        return
+    import shutil
+
+    scope = _scope(workspace_id, project_id)
+    project_dir = _root() / "projects" / scope
+    if project_dir.exists():
+        shutil.rmtree(project_dir, ignore_errors=True)
+    requests_dir = _root() / "requests"
+    if requests_dir.is_dir():
+        for req_file in requests_dir.glob("*.json"):
+            try:
+                data = json.loads(req_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, dict) and data.get("scope") == scope:
+                req_file.unlink(missing_ok=True)
+
+
+def _prune_old_deliveries(scope: str, *, keep_latest: int = 3, protected_task_id: str = "") -> list[str]:
+    import shutil
+
+    scope_dir = _root() / "projects" / scope
+    if not scope_dir.is_dir():
+        return []
+    keep_n = max(1, int(keep_latest))
+    candidates = [p for p in scope_dir.iterdir() if p.is_dir() and p.name.startswith("device_task_")]
+    candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    kept_ids: set[str] = set()
+    if protected_task_id:
+        kept_ids.add(protected_task_id)
+    for item in candidates:
+        if len(kept_ids) >= keep_n:
+            break
+        kept_ids.add(item.name)
+    removed_ids: list[str] = []
+    for item in candidates:
+        if item.name in kept_ids:
+            continue
+        shutil.rmtree(item, ignore_errors=True)
+        removed_ids.append(item.name)
+    if removed_ids:
+        active_req_ids = {
+            str((t.get("targets") or {}).get("request_id") or "")
+            for t in get_device_task_manager().list()
+            if t.get("type") == TASK_TYPE and t.get("status") in {"queued", "running"}
+        }
+        requests_dir = _root() / "requests"
+        if requests_dir.is_dir():
+            for req_file in requests_dir.glob("*.json"):
+                if req_file.stem in active_req_ids:
+                    continue
+                try:
+                    data = json.loads(req_file.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if isinstance(data, dict) and data.get("scope") == scope:
+                    # Only remove requests whose deliverable is no longer present.
+                    matching_tasks = [
+                        t for t in get_device_task_manager().list()
+                        if (t.get("targets") or {}).get("request_id") == req_file.stem
+                    ]
+                    if matching_tasks and all(str(t.get("task_id", "")) in removed_ids for t in matching_tasks):
+                        req_file.unlink(missing_ok=True)
+    return removed_ids
+
+
 def _read_request(request_id: str) -> dict[str, Any]:
     value = json.loads(_request_path(request_id).read_text(encoding="utf-8"))
     if not isinstance(value, dict):
@@ -216,6 +284,7 @@ def run_task(manager: Any, task_id: str, task: dict[str, Any]) -> None:
                     )
                 staging.replace(destination)
             manager._update(task_id, status="completed", stage="completed", result=result, message="原片同步母版已生成；需在 Resolve 手动转换多机位")
+            _prune_old_deliveries(scope, keep_latest=3, protected_task_id=task_id)
     except ResourceCancelled:
         manager._update(task_id, status="cancelled", stage="cancelled", message="Resolve 交付已取消")
     except Exception as error:

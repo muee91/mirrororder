@@ -5,6 +5,28 @@ from pathlib import Path
 from .paper_source_binding import bounded_hash,validate_render_canvas
 from .scene_interval_store import IntervalConflict
 
+def remove_project_paper_drafts(device_dir: Path, workspace_id: str, project_id: str) -> None:
+    if not workspace_id or not project_id:
+        return
+    root = Path(device_dir).resolve()
+    db_path = root / "paper-drafts.sqlite3"
+    if not db_path.is_file():
+        return
+    scope = hashlib.sha256(json.dumps([workspace_id, project_id], separators=(",", ":")).encode()).hexdigest()
+    renders_root = (root / "paper-draft-renders").resolve()
+    with sqlite3.connect(db_path, timeout=5) as db:
+        rows = db.execute("SELECT png_rel FROM drafts WHERE scope=?", (scope,)).fetchall()
+        for (png_rel,) in rows:
+            if not isinstance(png_rel, str) or not png_rel.strip():
+                continue
+            target = (renders_root / png_rel).resolve()
+            if target.is_relative_to(renders_root) and target.is_file():
+                target.unlink(missing_ok=True)
+        db.execute("DELETE FROM drafts WHERE scope=?", (scope,))
+        db.execute("DELETE FROM states WHERE scope=?", (scope,))
+        db.commit()
+
+
 class PDFDrafts:
     def __init__(self,device_dir,workspace_id,project_id,*,native_picker,native_renderer):
         if not workspace_id or not project_id:raise ValueError('project_scope_required')

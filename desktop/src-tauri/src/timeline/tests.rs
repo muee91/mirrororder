@@ -72,31 +72,43 @@
         project
     }
 
-    fn temp_storage(project_id: &str) -> TimelineStorage {
+    struct TempDirGuard(std::path::PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_storage(project_id: &str) -> (TimelineStorage, TempDirGuard) {
         let root = env::temp_dir().join(format!(
             "mirrororder-timeline-golden-{}-{}",
             std::process::id(),
             new_generation(project_id)
         ));
-        TimelineStorage::with_root(project_id, root).unwrap()
+        let guard = TempDirGuard(root.clone());
+        (TimelineStorage::with_root(project_id, root).unwrap(), guard)
     }
 
-    fn managed(project: TimelineProject) -> ManagedTimeline {
+    fn managed(project: TimelineProject) -> (ManagedTimeline, TempDirGuard) {
         let project_id = project.project_id.clone();
         let engine = TimelineEngine::new(project.clone()).unwrap();
-        let storage = temp_storage(&project_id);
+        let (storage, guard) = temp_storage(&project_id);
         let generation = new_generation(&project_id);
         storage.write_checkpoint(&project, &generation, 0).unwrap();
-        ManagedTimeline {
-            engine,
-            storage,
-            generation,
-            next_sequence: 1,
-            checkpoint_sequence: 0,
-            recovered_operations: 0,
-            used_backup: false,
-            ignored_partial_tail: false,
-        }
+        (
+            ManagedTimeline {
+                engine,
+                storage,
+                generation,
+                next_sequence: 1,
+                checkpoint_sequence: 0,
+                recovered_operations: 0,
+                used_backup: false,
+                ignored_partial_tail: false,
+            },
+            guard,
+        )
     }
 
     #[test]
@@ -129,7 +141,7 @@
 
     #[test]
     fn checkpoint_replacement_requires_the_current_rust_authority() {
-        let managed = managed(golden_project());
+        let (managed, _temp_dir) = managed(golden_project());
         let storage = managed.storage.clone();
         let current = Some(&managed);
 
@@ -159,7 +171,7 @@
 
     #[test]
     fn stale_authority_is_rejected_before_journal_write() {
-        let mut managed = managed(golden_project());
+        let (mut managed, _temp_dir) = managed(golden_project());
         let stale = authority(&managed);
         commit_operation(
             &mut managed,
@@ -202,7 +214,7 @@
 
     #[test]
     fn golden_timeline_lifecycle_replays_undo_redo_and_reopens_deterministically() {
-        let mut managed = managed(golden_project());
+        let (mut managed, _temp_dir) = managed(golden_project());
         let initial_generation = managed.generation.clone();
         assert_eq!(authority(&managed).revision, 0);
         assert_eq!(managed.engine.project().sequences[0].frame_rate.numerator, 24_000);

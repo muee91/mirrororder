@@ -298,9 +298,10 @@ def _first_video(day_dir, camdir):
 class Config:
     """项目配置。构造时自动探测 BASE 下所有天的格式与相机目录。"""
 
-    def __init__(self, base=None, work=None, out_dir=None, manual=None):
+    def __init__(self, base=None, work=None, out_dir=None, manual=None, audio_cache=None):
         self.BASE = base
         self.WORK = work
+        self.AUDIO_CACHE = audio_cache or (os.path.join(self.WORK, "audio") if self.WORK else None)
         self.OUT_DIR = out_dir or (os.path.join(base, "交付") if base else None)
         self.manual = manual or {}
         raw_patterns = self.manual.get("camera_patterns", {})
@@ -441,6 +442,7 @@ def get_config():
         work=data.get("WORK"),
         out_dir=data.get("OUT_DIR"),
         manual=data.get("manual", {}),
+        audio_cache=data.get("AUDIO_CACHE"),
     )
 
 

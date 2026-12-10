@@ -50,14 +50,9 @@ def device_state_dir() -> Path:
     override = os.environ.get("MIRRORORDER_DEVICE_STATE_DIR", "").strip()
     if override:
         return Path(override).expanduser()
-    data_override = os.environ.get("MIRRORORDER_DATA_DIR", "").strip()
-    if data_override:
-        return Path(data_override).expanduser().resolve()
-    if platform.system() == "Darwin":
-        return Path.home() / "Library" / "Application Support" / "MirrorOrder"
-    if os.name == "nt":
-        return Path(os.environ.get("APPDATA", Path.home())) / "MirrorOrder"
-    return Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "mirrororder"
+    from .device_runtime_settings import application_support_root
+
+    return application_support_root()
 
 
 def provisional_media_id(value: str) -> str:

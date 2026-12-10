@@ -21,14 +21,9 @@ DEFAULT_LOCAL_VISION_MODEL = "Qwen/Qwen3-VL-4B-Instruct-GGUF:Q4_K_M"
 
 
 def _application_support_root() -> Path:
-    override = os.environ.get("MIRRORORDER_DATA_DIR", "").strip()
-    if override:
-        return Path(override).expanduser().resolve()
-    if sys.platform == "darwin":
-        return Path.home() / "Library" / "Application Support" / "MirrorOrder"
-    if os.name == "nt":
-        return Path(os.environ.get("APPDATA", Path.home())) / "MirrorOrder"
-    return Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "mirrororder"
+    from .device_runtime_settings import application_support_root
+
+    return application_support_root()
 
 
 def _runtime_root() -> Path:

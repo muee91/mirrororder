@@ -11,15 +11,30 @@ from .local_intelligence_profiles import IDENTITY_PROFILES, SAMPLING_PROFILES
 from .local_vision_runtime import DEFAULT_LOCAL_VISION_MODEL
 
 
+CANONICAL_APP_DATA_NAME = "com.mirrororder.desktop"
+LEGACY_APP_DATA_NAME = "MirrorOrder"
+
+
+def _resolve_platform_app_root(canonical: Path, legacy: Path) -> Path:
+    if canonical.exists() or not legacy.exists():
+        return canonical
+    return legacy
+
+
 def application_support_root() -> Path:
     override = os.environ.get("MIRRORORDER_DATA_DIR", "").strip()
     if override:
         return Path(override).expanduser().resolve()
     if sys.platform == "darwin":
-        return Path.home() / "Library" / "Application Support" / "MirrorOrder"
+        base = Path.home() / "Library" / "Application Support"
+        return _resolve_platform_app_root(base / CANONICAL_APP_DATA_NAME, base / LEGACY_APP_DATA_NAME)
     if os.name == "nt":
-        return Path(os.environ.get("APPDATA", Path.home())) / "MirrorOrder"
-    return Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "mirrororder"
+        base = Path(os.environ.get("APPDATA", Path.home()))
+        return _resolve_platform_app_root(base / CANONICAL_APP_DATA_NAME, base / LEGACY_APP_DATA_NAME)
+    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+    canonical = (Path(xdg_data).expanduser() if xdg_data else (Path.home() / ".local" / "share")) / CANONICAL_APP_DATA_NAME
+    legacy = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "mirrororder"
+    return _resolve_platform_app_root(canonical, legacy)
 
 
 def settings_path() -> Path:

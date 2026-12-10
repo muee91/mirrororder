@@ -27,9 +27,17 @@ from ..source_descriptor import redact_device_media_paths
 
 _COPY_CHUNK_BYTES = 1024 * 1024
 _PROJECT_KEY_LINE = re.compile(r"^\s*(format|schema_version|id|name)\s*=")
-_NON_PORTABLE_PROJECT_FILES = {"output/tasks.json", "output/.multicam-sync/config.json"}
+_NON_PORTABLE_PROJECT_FILES = {
+    "output/tasks.json",
+    "output/.multicam-sync/config.json",
+    "output/.multicam-sync/work/config.json",
+}
 _LOCAL_SYNC_LAYOUT = ("output", ".multicam-sync", "media-layout")
 _LOCAL_SYNC_WORK = ("output", ".multicam-sync", "work")
+_LOCAL_SYNC_CACHE_DIRS = {
+    ("output", ".multicam-sync", "work", "audio"),
+    ("output", ".multicam-sync", "work", "recording-fingerprints"),
+}
 # Shared packages must not carry device bindings (INVARIANTS): /Volumes/...,
 # /Users/..., /home/... and Windows drive paths are device-local.
 _DEVICE_PATH_PATTERN = re.compile(
@@ -170,8 +178,8 @@ def _inventory(
             relative = child.relative_to(root)
             if relative.parts and relative.parts[0] == "cache" and not include_cache:
                 continue
-            if relative.parts == _LOCAL_SYNC_LAYOUT:
-                continue  # Recreated from device-local media bindings; never copy staged symlinks.
+            if relative.parts == _LOCAL_SYNC_LAYOUT or relative.parts in _LOCAL_SYNC_CACHE_DIRS:
+                continue  # Recreated from device-local media bindings/audio cache; never copy.
             if child.is_symlink():
                 raise ProjectTransferError(f"项目包不能包含符号链接目录：{relative.as_posix()}")
             safe_directories.append(name)
@@ -183,8 +191,8 @@ def _inventory(
                 continue
             if relative.as_posix() in _NON_PORTABLE_PROJECT_FILES:
                 continue
-            if relative.parts[:-1] == _LOCAL_SYNC_WORK and source.suffix.lower() == ".f32":
-                continue  # Derived sync audio fingerprints are device-side cache.
+            if relative.parts[:len(_LOCAL_SYNC_WORK)] == _LOCAL_SYNC_WORK and source.suffix.lower() in {".f32", ".npz"}:
+                continue  # Derived sync audio/fingerprint caches are device-side cache.
             if source.is_symlink():
                 if not allow_published_sync_link or relative.as_posix() != "output/sync/synchronized.fcpxml":
                     raise ProjectTransferError(f"项目包不能包含符号链接文件：{relative.as_posix()}")

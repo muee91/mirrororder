@@ -126,26 +126,57 @@ fn safe_project_key(project_id: &str) -> String {
     format!("{readable}-{:016x}", stable_hash(project_id))
 }
 
+fn pick_data_root(canonical: PathBuf, legacy: PathBuf) -> PathBuf {
+    if canonical.exists() || !legacy.exists() {
+        canonical
+    } else {
+        legacy
+    }
+}
+
 fn default_data_root() -> Result<PathBuf, String> {
+    for var in ["MIRRORORDER_DEVICE_STATE_DIR", "MIRRORORDER_DATA_DIR"] {
+        if let Some(raw) = env::var_os(var) {
+            let text = raw.to_string_lossy().trim().to_string();
+            if !text.is_empty() {
+                return Ok(PathBuf::from(text).join("timeline-v1"));
+            }
+        }
+    }
     if cfg!(target_os = "windows") {
-        return env::var_os("LOCALAPPDATA")
+        let base = env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
-            .map(|path| path.join("MirrorOrder").join("timeline-v1"))
-            .ok_or_else(|| "找不到 Windows LOCALAPPDATA，无法持久化 Timeline".to_string());
+            .ok_or_else(|| "找不到 Windows LOCALAPPDATA，无法持久化 Timeline".to_string())?;
+        return Ok(pick_data_root(
+            base.join("com.mirrororder.desktop").join("timeline-v1"),
+            base.join("MirrorOrder").join("timeline-v1"),
+        ));
     }
     if cfg!(target_os = "macos") {
-        return env::var_os("HOME")
+        let base = env::var_os("HOME")
             .map(PathBuf::from)
-            .map(|path| path.join("Library").join("Application Support").join("MirrorOrder").join("timeline-v1"))
-            .ok_or_else(|| "找不到 HOME，无法持久化 Timeline".to_string());
+            .map(|path| path.join("Library").join("Application Support"))
+            .ok_or_else(|| "找不到 HOME，无法持久化 Timeline".to_string())?;
+        return Ok(pick_data_root(
+            base.join("com.mirrororder.desktop").join("timeline-v1"),
+            base.join("MirrorOrder").join("timeline-v1"),
+        ));
     }
     if let Some(root) = env::var_os("XDG_DATA_HOME") {
-        return Ok(PathBuf::from(root).join("MirrorOrder").join("timeline-v1"));
+        let base = PathBuf::from(root);
+        return Ok(pick_data_root(
+            base.join("com.mirrororder.desktop").join("timeline-v1"),
+            base.join("MirrorOrder").join("timeline-v1"),
+        ));
     }
-    env::var_os("HOME")
+    let base = env::var_os("HOME")
         .map(PathBuf::from)
-        .map(|path| path.join(".local").join("share").join("MirrorOrder").join("timeline-v1"))
-        .ok_or_else(|| "找不到 XDG_DATA_HOME/HOME，无法持久化 Timeline".to_string())
+        .map(|path| path.join(".local").join("share"))
+        .ok_or_else(|| "找不到 XDG_DATA_HOME/HOME，无法持久化 Timeline".to_string())?;
+    Ok(pick_data_root(
+        base.join("com.mirrororder.desktop").join("timeline-v1"),
+        base.join("MirrorOrder").join("timeline-v1"),
+    ))
 }
 
 fn sync_parent(path: &Path) -> Result<(), String> {

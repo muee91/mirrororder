@@ -227,7 +227,41 @@ class TaskManager:
                 _write_json(path, payload)
         return payload
 
+    @staticmethod
+    def _prune_tasks(
+        tasks: list[dict[str, Any]],
+        *,
+        max_terminal: int = 100,
+        max_logs_per_task: int = 200,
+    ) -> list[dict[str, Any]]:
+        if not tasks:
+            return []
+        for task in tasks:
+            logs = task.get("logs")
+            if isinstance(logs, list) and len(logs) > max_logs_per_task:
+                task["logs"] = logs[-max_logs_per_task:]
+        keep_indices: set[int] = set()
+        latest_completed_by_type: dict[str, int] = {}
+        terminal_indices: list[int] = []
+        for idx, task in enumerate(tasks):
+            status = str(task.get("status", "") or "")
+            if status in {"queued", "running"}:
+                keep_indices.add(idx)
+                continue
+            terminal_indices.append(idx)
+            if status == "completed":
+                ttype = str(task.get("type", "") or "")
+                if ttype:
+                    latest_completed_by_type[ttype] = idx
+        keep_indices.update(latest_completed_by_type.values())
+        if max_terminal > 0:
+            keep_indices.update(terminal_indices[-max_terminal:])
+        return [tasks[idx] for idx in sorted(keep_indices)]
+
     def _save(self, config: ProjectConfig, payload: dict[str, Any]) -> None:
+        raw_tasks = payload.get("tasks")
+        if isinstance(raw_tasks, list):
+            payload = {**payload, "tasks": self._prune_tasks([t for t in raw_tasks if isinstance(t, dict)])}
         _write_json(self._path(config), payload)
 
     def list(self, project_id: str) -> list[dict[str, Any]]:

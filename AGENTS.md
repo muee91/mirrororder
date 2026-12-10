@@ -36,6 +36,7 @@
 - `clip_id` 是项目 occurrence；`media_id` 是跨电脑物理媒体身份。绝对路径只归本机 binding，不进入共享事实。
 - GET/Inspector 不做重扫描、FFmpeg、模型下载或长推理。长任务必须走 durable task，提供真实阶段、最近活动、错误和安全取消；没有可信分母不显示假百分比。
 - 禁止提交真实 `projects/*`、媒体、cache/output、任务日志、模型、密钥和绝对路径；只保留 `projects/.gitkeep` 和合成 `tests/fixtures/`。
+- 测试、冒烟与 Agent 验收严禁读写正式 `~/Library/Application Support/com.mirrororder.desktop` 与 `~/Movies/镜序`，禁止捏造一次性 QA Bundle ID 或在 `~` 根目录跑 `pytest`/`ruff`；临时/Codex `git worktree` 用完必 `git worktree remove` + `prune`，可定期跑 `python3 scripts/clean_local_test_pollution.py` 体检。
 - 不追加全局 CSS 覆盖层掩盖 UI 结构问题，不把四个领域重新揉成一个巨型工作台。
 - 同步优先重制期间不启动与主链无关的大规模 package migration；保留 `src/script_organizer/` compatibility facade 和 `runtime_stack.py` 现有组合入口。
 

@@ -80,12 +80,18 @@ Desktop 项目内一级工作区固定为：
 
 - 测试项目只使用 `tests/fixtures/` 的最小合成/脱敏数据。
 - `clip_id` 表示项目 occurrence；`media_id` 表示与路径无关的物理媒体身份。
+- 测试、冒烟与 Agent 本地验收必须显式注入隔离的 `MIRRORORDER_DATA_DIR`、`MIRRORORDER_DEVICE_STATE_DIR` 与临时 workspace 目录；Rust/Python 临时目录必须通过 RAII `Drop` / `tmp_path` / `trap` 自动回收。
+- Codex 或临时分支创建的 `git worktree` 在合并或放弃后必须立即执行 `git worktree remove` 与 `git worktree prune`。
+- 本机可重建重缓存（音频提取中间工作区、抽帧缩略图、渲染临时图等）与权威项目事实/用户密钥分离，禁止无限累积且无清理边界；设备状态统一归口单一应用目录，避免多目录分裂。
 
 ### MUST NOT
 
 - 提交真实 production `projects/*`、媒体输入、cache/output、review/tasks/locks。
 - 把 `/Volumes/...`、`/Users/...`、Windows 盘符等设备绝对路径写入共享 artifact、源码 Git 或 durable task target。
 - 把模型 API key/secret 写进 workspace/project/review/audit/editorial 或同步产物。
+- 为单次 UI/QA 验收捏造一次性 macOS Bundle ID（如 `com.mirrororder.*qa*`），污染 `~/Library/WebKit`、`Preferences`、`Caches` 与 `$TMPDIR`（验收统一复用固定 QA ID 或隔离 `HOME`）。
+- 在测试、冒烟脚本或 Agent 操作中直接读写正式 `~/Library/Application Support/com.mirrororder.desktop` 或 `~/Movies/镜序`。
+- 在家目录 `~` 下直接运行 `pytest` / `ruff` 或落临时截图/脚本；覆盖安装 `.app` 时不得遗留 `.mirrororder-update.*` / `mirrororder.previous.*.app` 等临时目录。
 
 ## Production UI implementation authority
 

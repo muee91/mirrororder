@@ -29,7 +29,11 @@ def _json(value: object) -> str:
 
 
 def _safe_workspace_key(workspace_id: str) -> str:
-    raw = str(workspace_id or "").strip()
+    if workspace_id is None:
+        raise ValueError("workspace_id 不能为空")
+    if not isinstance(workspace_id, str):
+        raise TypeError(f"workspace_id 必须是字符串，收到 {type(workspace_id).__name__}")
+    raw = workspace_id.strip()
     if not raw:
         raise ValueError("workspace_id 不能为空")
     safe = _SAFE_ID.sub("_", raw).strip("._-")
@@ -316,9 +320,19 @@ class WorkspaceDatabase:
             connection.commit()
 
     def remove_project(self, project_id: str) -> None:
+        clean_id = str(project_id or "").strip()
+        if not clean_id:
+            return
         with self._lock, self.connection() as connection:
-            connection.execute("DELETE FROM projects WHERE project_id=?", (str(project_id),))
+            connection.execute("DELETE FROM projects WHERE project_id=?", (clean_id,))
             connection.commit()
+        if "/" not in clean_id and "\\" not in clean_id and ".." not in clean_id:
+            import shutil
+
+            for sub in ("frames", "identity-frames"):
+                target = self.path.parent / sub / clean_id
+                if target.exists():
+                    shutil.rmtree(target, ignore_errors=True)
 
     def sync_take_index(
         self,

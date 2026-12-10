@@ -628,6 +628,9 @@ def auto_align_recordings(
             if row["id"] != expected_id:
                 return pending("reference_cache_identity_changed")
             cache = work / "audio" / (row["id"] + ".f32")
+            if not cache.is_file() and work.name == "work" and work.parent.name == ".multicam-sync":
+                from .multicam_sync_engine import resolve_sync_audio_dir
+                cache = resolve_sync_audio_dir(work.parent.parent) / (row["id"] + ".f32")
             if not cache.is_file() or cache.stat().st_size < 4 * SR * 4:
                 continue
             if identity not in clocks:
@@ -768,10 +771,16 @@ def auto_align_recordings(
             with fast_index_lock:
                 if fast_index_holder["index"] is None:
                     from .recording_reference_index import FastFingerprintIndex
+                    from .multicam_sync_engine import resolve_recording_fingerprints_dir
+                    fp_dir = (
+                        resolve_recording_fingerprints_dir(work.parent.parent, for_write=True)
+                        if work.name == "work" and work.parent.name == ".multicam-sync"
+                        else work / "recording-fingerprints"
+                    )
                     log("正在装载全库声纹矩阵索引（单次内存加速）…")
                     fast_index_holder["index"] = FastFingerprintIndex(
                         reference_rows,
-                        work / "recording-fingerprints",
+                        fp_dir,
                         check_cancelled=check_cancelled,
                     )
         return fast_index_holder["index"]
@@ -947,8 +956,14 @@ def auto_align_recordings(
             last_measured: dict = {"windows": [], "refs": [], "per_window": None}
 
             def _build_cands(win_list):
+                from .multicam_sync_engine import resolve_recording_fingerprints_dir
+                fp_dir = (
+                    resolve_recording_fingerprints_dir(work.parent.parent, for_write=True)
+                    if work.name == "work" and work.parent.name == ".multicam-sync"
+                    else work / "recording-fingerprints"
+                )
                 return build_recording_reference_candidates(
-                    reference_rows, win_list, work / "recording-fingerprints",
+                    reference_rows, win_list, fp_dir,
                     sample_rate=SR, check_cancelled=check_cancelled,
                     memory_cache=feature_memory_cache,
                     memory_cache_lock=cache_lock,

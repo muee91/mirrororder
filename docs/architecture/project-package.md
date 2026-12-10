@@ -141,6 +141,15 @@ Project Package 是项目物理边界，不是一个新的 domain store。数据
 - `output/tasks.json` 在 Import / Save As 中统一排除，因为 durable task history 属于原 Host / runner 的 operational state，不是可移植项目 authority；
 - cache 以后可以作为显式选项，不改变 authority 定义。
 
+### 运行产物四层规范（L1–L4）与回收边界
+
+为避免 GB 级可重建中间产物混入权威事实、以及本机设备目录分裂或无限膨胀，运行产物按四层治理：
+
+1. **L1 项目权威事实**（`projects/<project_id>/{project.toml, inputs/, output/}`）：仅存小体积权威 JSON、剧本与同步报告，严禁把 GB 级中间音频缓存打入可移植 `.mirrorproj`（同步工程的 `positions_*.tsv` 与 `sync_report.json` 保留在 `output/`）。
+2. **L2 项目可重建缓存**（`projects/<project_id>/cache/`）：含 `cache/transcripts/` 与 `cache/multicam-sync/{audio,recording-fingerprints}`；可随时通过项目缓存清理接口安全回收，不影响已确认的同步母版与时间线。
+3. **L3 本机不可重建设备状态与共享模型**：统一归口单一应用目录（`~/Library/Application Support/com.mirrororder.desktop/`，仅在未迁出时兼容回退旧 `MirrorOrder/`），存放 `model-secrets.json`、`media-bindings.json`、`workspace.sqlite3` 及跨项目 `models/`、`speech/`、`runtime/`。
+4. **L4 本机可重建渲染缓存与有界任务历史**：`tasks.json` 与 `device-tasks.json` 滚动保留最近 100 条终态任务（同时强制保留全部活跃任务与每类最新 `completed` 任务）；`resolve-deliveries` 按项目保留最近 3 份 `.drp`；删除项目时联动回收 `frames/`、`identity-frames/`、`resolve-deliveries/` 与 `paper-drafts` 渲染图。
+
 ## 6. 打开外部 `.mirrorproj`
 
 Desktop 的“打开项目…”是**导入到当前 workspace**，不是把外部绝对路径永久登记进 Registry。
