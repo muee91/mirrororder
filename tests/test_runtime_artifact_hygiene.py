@@ -8,8 +8,10 @@ import time
 from pathlib import Path
 
 from script_organizer.config import ProjectConfig
+from script_organizer.desktop_runtime import _storage_summary_payload
 from script_organizer.device_runtime_settings import application_support_root
 from script_organizer.device_tasks import DeviceTaskManager
+from script_organizer.face_quality import identity_quality_flags
 from script_organizer.media_identity import device_state_dir
 from script_organizer.multicam_sync_engine import (
     purge_sync_audio_cache,
@@ -173,3 +175,45 @@ def test_task_managers_prune_terminal_history_and_logs() -> None:
     assert "d_run" in dev_ids
     assert len(pruned_dev[0]["logs"]) == 200
     assert len(pruned_dev) <= 104
+
+
+def test_desktop_storage_summary_and_static_prop_flags(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("MIRRORORDER_DATA_DIR", str(tmp_path / "device"))
+    monkeypatch.setenv("MIRRORORDER_DEVICE_STATE_DIR", str(tmp_path / "device"))
+
+    proj = tmp_path / "proj"
+    (proj / "cache" / "multicam-sync" / "audio").mkdir(parents=True)
+    (proj / "cache" / "multicam-sync" / "audio" / "a.f32").write_bytes(b"0" * 4096)
+    (proj / "output").mkdir(parents=True)
+    (proj / "output" / "script.json").write_text('{"segments": []}', encoding="utf-8")
+    toml = proj / "project.toml"
+    toml.write_text('[project]\nid="p_store"\nname="测试剧"\n[output]\ndirectory="./output"\n', encoding="utf-8")
+
+    fake_current = type(
+        "FakeService",
+        (),
+        {
+            "workspace": type("Ws", (), {"workspace_id": "ws_store"})(),
+            "registry": type(
+                "Reg",
+                (),
+                {"list": lambda self: [type("E", (), {"project_id": "p_store", "name": "测试剧", "config_path": toml})()]},
+            )(),
+            "tasks": type("Tasks", (), {"list": lambda self, pid: []})(),
+        },
+    )()
+
+    payload = _storage_summary_payload(fake_current)
+    assert payload["contract"] == "desktop_storage.v1"
+    assert payload["reclaimable_sync_cache_bytes"] == 4096
+    assert payload["projects"][0]["sync_audio_cache_bytes"] == 4096
+    assert payload["projects"][0]["authoritative_bytes"] > 0
+
+    # High-saturation static prop (e.g. door god / wall poster) & extreme OOD norm
+    prop_flags = identity_quality_flags([{"quality_norm": 22.0, "chroma_mean": 28.0, "hsv_s_p75": 150.0}])
+    assert prop_flags["is_static_prop"] is True
+    ood_flags = identity_quality_flags([{"quality_norm": 27.9, "chroma_mean": 8.0, "hsv_s_p75": 40.0}])
+    assert ood_flags["is_static_prop"] is True
+    # Normal human actor face should not be flagged as static prop
+    actor_flags = identity_quality_flags([{"quality_norm": 20.5, "chroma_mean": 11.0, "hsv_s_p75": 65.0}])
+    assert actor_flags["is_static_prop"] is False

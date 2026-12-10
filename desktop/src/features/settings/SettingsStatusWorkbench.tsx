@@ -12,6 +12,7 @@ import { useShowRoughCutPreference } from "../../app/desktopPreferences";
 import { CollaborationPanel } from "./CollaborationPanel";
 import { DesktopAppearanceControl } from "./DesktopAppearanceControl";
 import { LocalRuntimePanel } from "./LocalRuntimePanel";
+import { StorageCachePanel } from "./StorageCachePanel";
 import "./settings-preferences.css";
 
 declare const __MIRRORORDER_FRONTEND_REVISION__: string;
@@ -20,7 +21,7 @@ export const SETTINGS_REFRESH_EVENT = "mirrororder:settings-refresh";
 
 interface Props { baseUrl: string; projectId?: string }
 type EpisodeMode = "first" | "all" | "number";
-type SettingsCategory = "general" | "assistant" | "local" | "team" | "diagnostics";
+type SettingsCategory = "general" | "assistant" | "local" | "storage" | "team" | "diagnostics";
 
 const SETTINGS_CATEGORIES: Array<{
   id: SettingsCategory;
@@ -31,6 +32,7 @@ const SETTINGS_CATEGORIES: Array<{
   { id: "general", label: "通用", description: "外观主题、本机操作者署名与界面偏好，仅影响当前设备。", icon: "tools" },
   { id: "assistant", label: "小镜 AI 能力", description: "查看与配置对话、画面理解、语义检索模型及外部 MCP 接入。", icon: "sparkle" },
   { id: "local", label: "本地 AI 与身份识别", description: "管理本机多模态模型、人脸与声纹识别引擎及本地缓存占用。", icon: "identity" },
+  { id: "storage", label: "存储与缓存", description: "查看各项目权威事实与可重建缓存占用，安全释放 GB 级同步音频缓存。", icon: "folder" },
   { id: "team", label: "团队审阅", description: "控制局域网网页审阅端的默认外观、刷新频率与协作成员权限。", icon: "team" },
   { id: "diagnostics", label: "高级诊断", description: "查看本机工作区路径、Python/媒体环境与运行诊断摘要。", icon: "activity" },
 ];
@@ -271,6 +273,13 @@ export function SettingsStatusWorkbench({ baseUrl, projectId }: Props) {
               <div className="settings-local-section" aria-label="本地 AI 与身份识别">
                 <LocalRuntimePanel baseUrl={baseUrl} />
               </div>
+            ) : null}
+
+            {activeCategory === "storage" ? (
+              <section className="settings-preference-section" aria-labelledby="settings-storage-title">
+                <span id="settings-storage-title" className="settings-sr-only">存储与缓存</span>
+                <StorageCachePanel baseUrl={baseUrl} />
+              </section>
             ) : null}
 
             {activeCategory === "team" ? (

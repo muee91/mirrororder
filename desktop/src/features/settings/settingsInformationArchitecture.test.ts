@@ -9,11 +9,12 @@ function read(relative: string): string {
 describe("Desktop settings information architecture", () => {
   it("groups user-facing preferences by responsibility instead of rendering an engineering dashboard", () => {
     const settings = read("./SettingsStatusWorkbench.tsx");
-    for (const label of ["通用", "本地 AI 与身份识别", "小镜", "团队审阅", "高级诊断"]) {
+    for (const label of ["通用", "本地 AI 与身份识别", "存储与缓存", "小镜", "团队审阅", "高级诊断"]) {
       expect(settings).toContain(label);
     }
     expect(settings).toContain("<DesktopAppearanceControl />");
     expect(settings).toContain("<LocalRuntimePanel baseUrl={baseUrl} />");
+    expect(settings).toContain("<StorageCachePanel baseUrl={baseUrl} />");
     expect(settings).toContain("<AssistantModelsPanel baseUrl={baseUrl} />");
     expect(settings).toContain("<CollaborationPanel baseUrl={baseUrl} />");
     expect(settings).toContain('className="team-web-advanced"');

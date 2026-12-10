@@ -951,7 +951,19 @@ export function IdentityWorkbench({ baseUrl, projectId, onOpenOccurrence }: Prop
                             忽略
                           </button>
                         </div>
-                      ) : null}
+                      ) : (
+                        <div className="identity-triage-ghost-row" onClick={(e) => e.stopPropagation()}>
+                          <button
+                            type="button"
+                            className="identity-triage-ghost"
+                            disabled={anyBusy}
+                            title="撤销忽略，重新放回「待整理」"
+                            onClick={() => void runBatchDisposition([row.identity_id], "active", "", false)}
+                          >
+                            退回待整理
+                          </button>
+                        </div>
+                      )}
                     </article>
                   );
                 })}

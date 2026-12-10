@@ -63,6 +63,37 @@ export interface LocalRuntimePayload {
   environment: DesktopEnvironment;
   device_task?: ProjectTask;
 }
+export interface DesktopStorageDeviceAssets {
+  models_bytes: number;
+  speech_bytes: number;
+  runtime_bytes: number;
+  resolve_deliveries_bytes: number;
+  workspace_db_bytes: number;
+  frames_bytes: number;
+  identity_frames_bytes: number;
+  total_bytes: number;
+}
+export interface DesktopStorageProjectRow {
+  project_id: string;
+  name: string;
+  authoritative_bytes: number;
+  sync_audio_cache_bytes: number;
+  transcript_cache_bytes: number;
+  total_bytes: number;
+  has_active_task: boolean;
+}
+export interface DesktopStorageSummaryPayload {
+  contract: "desktop_storage.v1" | string;
+  device_root: string;
+  device_assets: DesktopStorageDeviceAssets;
+  projects: DesktopStorageProjectRow[];
+  reclaimable_sync_cache_bytes: number;
+}
+export interface ProjectCachePurgeResult {
+  reclaimed_bytes: number;
+  removed_paths: string[];
+  kept_sync_master: boolean;
+}
 export type LocalRuntimeAction =
   | { action: "set"; auto_transcribe_after_sync?: boolean; local_vision_enabled?: boolean; local_vision_model?: string; face_identity_enabled?: boolean; speaker_identity_enabled?: boolean }
   | { action: "prepare" }
@@ -248,6 +279,10 @@ export class DesktopClient {
   saveFrontendSettings(settings: FrontendSettings): Promise<FrontendSettings> { return requestJson(this.baseUrl, "/api/v1/settings", { method: "POST", body: JSON.stringify(settings) }); }
   localRuntime(): Promise<LocalRuntimePayload> { return requestJson(this.baseUrl, "/api/v1/desktop-local-runtime"); }
   updateLocalRuntime(action: LocalRuntimeAction): Promise<LocalRuntimePayload> { return requestJson(this.baseUrl, "/api/v1/desktop-local-runtime", { method: "POST", body: JSON.stringify(action) }); }
+  storageSummary(): Promise<DesktopStorageSummaryPayload> { return requestJson(this.baseUrl, "/api/v1/desktop-storage"); }
+  purgeProjectCache(projectId: string): Promise<ProjectCachePurgeResult> {
+    return requestJson(this.baseUrl, `${projectPath(projectId)}/cache/purge`, { method: "POST", body: JSON.stringify({}) });
+  }
   collaboration(): Promise<CollaborationPayload> { return requestJson(this.baseUrl, "/api/v1/desktop-collaboration"); }
   updateCollaborator(userId: string, values: Partial<Pick<CollaborationUser, "nickname" | "role" | "status">>): Promise<CollaborationPayload> {
     const value = userId.trim();

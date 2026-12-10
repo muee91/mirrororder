@@ -213,6 +213,122 @@ def _apply_runtime_action(service: Any, payload: dict[str, Any]) -> dict[str, An
     return result
 
 
+def _dir_bytes(path: Path) -> int:
+    if not path.exists() or path.is_symlink():
+        return 0
+    if path.is_file():
+        try:
+            return path.stat().st_size
+        except OSError:
+            return 0
+    total = 0
+    stack = [path]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(Path(entry.path))
+                    elif entry.is_file(follow_symlinks=False):
+                        try:
+                            total += entry.stat(follow_symlinks=False).st_size
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+    return total
+
+
+def _storage_summary_payload(current: Any) -> dict[str, Any]:
+    from .config import ProjectConfig
+    from .device_runtime_settings import application_support_root
+    from .multicam_sync_engine import sync_cache_root
+    from .workspace_db import workspace_database_path
+
+    app_root = application_support_root()
+    ws_id = _workspace_id(current)
+    ws_db_path = workspace_database_path(ws_id)
+    ws_dir = ws_db_path.parent
+
+    models_bytes = _dir_bytes(app_root / "models")
+    speech_bytes = _dir_bytes(app_root / "speech")
+    runtime_bytes = _dir_bytes(app_root / "runtime")
+    resolve_deliveries_bytes = _dir_bytes(app_root / "resolve-deliveries")
+    workspace_db_bytes = sum(
+        _dir_bytes(ws_db_path.with_name(ws_db_path.name + suffix))
+        for suffix in ("", "-wal", "-shm")
+    )
+    frames_bytes = _dir_bytes(ws_dir / "frames")
+    identity_frames_bytes = _dir_bytes(ws_dir / "identity-frames")
+    device_total = (
+        models_bytes
+        + speech_bytes
+        + runtime_bytes
+        + resolve_deliveries_bytes
+        + workspace_db_bytes
+        + frames_bytes
+        + identity_frames_bytes
+    )
+
+    projects: list[dict[str, Any]] = []
+    reclaimable_total = 0
+    for entry in current.registry.list():
+        try:
+            cfg = ProjectConfig.from_file(entry.config_path)
+            project_root = Path(entry.config_path).parent
+            output_dir = cfg.output_dir
+            sync_audio_cache_bytes = (
+                _dir_bytes(sync_cache_root(output_dir) / "audio")
+                + _dir_bytes(sync_cache_root(output_dir) / "recording-fingerprints")
+                + _dir_bytes(output_dir / ".multicam-sync" / "work" / "audio")
+                + _dir_bytes(output_dir / ".multicam-sync" / "work" / "recording-fingerprints")
+            )
+            transcript_cache_bytes = _dir_bytes(cfg.transcript_dir)
+            total_bytes = _dir_bytes(project_root)
+            authoritative_bytes = max(0, total_bytes - sync_audio_cache_bytes - transcript_cache_bytes)
+            has_active_task = any(
+                t.get("status") in {"queued", "running"} for t in current.tasks.list(entry.project_id)
+            )
+        except Exception:
+            sync_audio_cache_bytes = 0
+            transcript_cache_bytes = 0
+            total_bytes = 0
+            authoritative_bytes = 0
+            has_active_task = False
+        reclaimable_total += sync_audio_cache_bytes
+        projects.append(
+            {
+                "project_id": entry.project_id,
+                "name": entry.name,
+                "authoritative_bytes": authoritative_bytes,
+                "sync_audio_cache_bytes": sync_audio_cache_bytes,
+                "transcript_cache_bytes": transcript_cache_bytes,
+                "total_bytes": total_bytes,
+                "has_active_task": has_active_task,
+            }
+        )
+
+    return {
+        "contract": "desktop_storage.v1",
+        "device_root": str(app_root),
+        "device_assets": {
+            "models_bytes": models_bytes,
+            "speech_bytes": speech_bytes,
+            "runtime_bytes": runtime_bytes,
+            "resolve_deliveries_bytes": resolve_deliveries_bytes,
+            "workspace_db_bytes": workspace_db_bytes,
+            "frames_bytes": frames_bytes,
+            "identity_frames_bytes": identity_frames_bytes,
+            "total_bytes": device_total,
+        },
+        "projects": projects,
+        "reclaimable_sync_cache_bytes": reclaimable_total,
+    }
+
+
 def install_desktop_runtime() -> None:
     """Expose Desktop-only parity adapters over existing Python Core stores.
 
@@ -269,6 +385,10 @@ def install_desktop_runtime() -> None:
                 if parts == ["api", "v1", "desktop-local-runtime"]:
                     self._local_only()
                     self._send_json(_local_runtime_payload(current))
+                    return
+                if parts == ["api", "v1", "desktop-storage"]:
+                    self._local_only()
+                    self._send_json(_storage_summary_payload(current))
                     return
                 if parts == ["api", "v1", "desktop-collaboration"]:
                     self._local_only()

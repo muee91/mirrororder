@@ -513,6 +513,7 @@ def identity_quality_flags(observations_meta: list[dict[str, Any]]) -> dict[str,
     frontal_scores: list[float] = []
     quality_norms: list[float] = []
     chroma_means: list[float] = []
+    hsv_s_values: list[float] = []
     face_sizes: list[float] = []
     mono_measured = 0
     mono_true = 0
@@ -539,6 +540,10 @@ def identity_quality_flags(observations_meta: list[dict[str, Any]]) -> dict[str,
         raw_chroma = meta.get("chroma_mean")
         if isinstance(raw_chroma, (int, float)):
             chroma_means.append(float(raw_chroma))
+
+        raw_hsv_s = meta.get("hsv_s_p75")
+        if isinstance(raw_hsv_s, (int, float)):
+            hsv_s_values.append(float(raw_hsv_s))
 
         bbox = meta.get("bbox")
         if isinstance(bbox, (list, tuple)) and len(bbox) >= 4:
@@ -580,14 +585,24 @@ def identity_quality_flags(observations_meta: list[dict[str, Any]]) -> dict[str,
     best_size = round(max(face_sizes), 1) if face_sizes else None
     median_qnorm = sorted(quality_norms)[len(quality_norms) // 2] if quality_norms else None
     median_chroma = sorted(chroma_means)[len(chroma_means) // 2] if chroma_means else None
+    median_hsv_s = sorted(hsv_s_values)[len(hsv_s_values) // 2] if hsv_s_values else None
     # Printed illustrations, posters, and wall paintings produce out-of-distribution
     # hyper-large ArcFace norms (>= 26.5 vs real camera actors 15-24.5) and high ink chroma.
     is_static_prop = bool(
-        len(quality_norms) >= 3
-        and median_qnorm is not None
-        and (
-            median_qnorm >= 26.5
-            or (median_qnorm >= 25.5 and median_chroma is not None and median_chroma >= 9.0)
+        (
+            len(quality_norms) >= 3
+            and median_qnorm is not None
+            and (
+                median_qnorm >= 26.5
+                or (median_qnorm >= 25.5 and median_chroma is not None and median_chroma >= 9.0)
+            )
+        )
+        or (len(quality_norms) >= 1 and median_qnorm is not None and median_qnorm >= 27.5)
+        or (
+            median_hsv_s is not None
+            and median_hsv_s >= 135.0
+            and median_chroma is not None
+            and median_chroma >= 24.0
         )
     )
     return {
