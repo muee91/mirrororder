@@ -217,3 +217,38 @@ def test_desktop_storage_summary_and_static_prop_flags(monkeypatch, tmp_path: Pa
     # Normal human actor face should not be flagged as static prop
     actor_flags = identity_quality_flags([{"quality_norm": 20.5, "chroma_mean": 11.0, "hsv_s_p75": 65.0}])
     assert actor_flags["is_static_prop"] is False
+
+
+def test_known_text_alignment_cache_uses_application_support_root(monkeypatch, tmp_path: Path) -> None:
+    from script_organizer import known_text_alignment
+
+    monkeypatch.delenv("MIRRORORDER_ALIGNMENT_CACHE_DIR", raising=False)
+    monkeypatch.setenv("MIRRORORDER_DATA_DIR", str(tmp_path / "device"))
+    assert known_text_alignment._cache_dir() == (tmp_path / "device").resolve() / "caches" / "alignment"
+
+
+def test_vision_provider_temporary_frames_cleans_up_on_success_and_error(tmp_path: Path) -> None:
+    import pytest
+    from script_organizer.vision_provider import VisionProvider, VisionProviderConfig
+
+    provider = VisionProvider(VisionProviderConfig(provider="local", model="fixture"))
+    created_dirs: list[Path] = []
+
+    def fake_extract(_path: str, _start: float, _end: float | None) -> list[Path]:
+        d = tmp_path / f"mirrororder-vision-{len(created_dirs)}"
+        d.mkdir(parents=True)
+        f = d / "frame-1.jpg"
+        f.write_bytes(b"jpg")
+        created_dirs.append(d)
+        return [f]
+
+    provider.extract_frames = fake_extract  # type: ignore[method-assign]
+    with provider.temporary_frames("a.mp4", 0.0, 1.0) as frames:
+        assert len(frames) == 1 and created_dirs[0].is_dir()
+    assert not created_dirs[0].exists()
+
+    with pytest.raises(RuntimeError):
+        with provider.temporary_frames("a.mp4", 0.0, 1.0):
+            assert created_dirs[1].is_dir()
+            raise RuntimeError("boom")
+    assert not created_dirs[1].exists()

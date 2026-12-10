@@ -213,10 +213,9 @@ def _try_visual_rescue(
     start = float(member.get("source_start", 0) or 0)
     raw_end = member.get("source_end")
     end = float(raw_end) if raw_end is not None else start + float(member.get("duration", 0) or 0)
-    frames = vision.extract_frames(str(member.get("media_path", "")), start, end)
-    if not frames:
-        return None
-    try:
+    with vision.temporary_frames(str(member.get("media_path", "")), start, end) as frames:
+        if not frames:
+            return None
         result = vision.rescue({
             "group_id": str(group.get("group_id", "")),
             "camera": str(member.get("camera", "")),
@@ -226,8 +225,6 @@ def _try_visual_rescue(
             "following_confirmed_script_position": following,
             "rule": "仅从给定 candidates 选择；禁止搜索或发明其它剧本位置",
         }, frames)
-    finally:
-        shutil.rmtree(frames[0].parent, ignore_errors=True)
     if not result or not result.get("candidate_id") or float(result.get("confidence", 0) or 0) < vision.config.min_confidence:
         return None
     selected = next(((candidate, public) for candidate, public in rows if public["candidate_id"] == result["candidate_id"]), None)

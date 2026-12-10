@@ -20,7 +20,9 @@ def _cache_dir() -> Path:
     configured = os.environ.get("MIRRORORDER_ALIGNMENT_CACHE_DIR", "").strip()
     if configured:
         return Path(configured).expanduser()
-    return Path.home() / ".cache" / "mirrororder" / "alignment"
+    from .device_runtime_settings import application_support_root
+
+    return application_support_root() / "caches" / "alignment"
 
 
 def _alignment_cache_key(audio_path: str | Path, text: str, model_name: str) -> str:

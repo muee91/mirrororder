@@ -6,9 +6,10 @@ import os
 import shutil
 import subprocess
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .device_runtime_settings import load_runtime_settings
 from .model_connections import load_model_connections
@@ -156,23 +157,41 @@ class VisionProvider:
         ]
         output_dir = Path(tempfile.mkdtemp(prefix="mirrororder-vision-"))
         frames: list[Path] = []
-        for index, fraction in enumerate(fractions):
-            timestamp = start + span * fraction
-            target = output_dir / f"frame-{index + 1}.jpg"
-            command = [
-                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-                "-ss", f"{timestamp:.3f}", "-i", str(source),
-                "-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "3", str(target),
-            ]
-            try:
-                subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45)
-            except (OSError, subprocess.SubprocessError):
-                continue
-            if target.is_file() and target.stat().st_size > 0:
-                frames.append(target)
+        try:
+            for index, fraction in enumerate(fractions):
+                timestamp = start + span * fraction
+                target = output_dir / f"frame-{index + 1}.jpg"
+                command = [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-ss", f"{timestamp:.3f}", "-i", str(source),
+                    "-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "3", str(target),
+                ]
+                try:
+                    subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45)
+                except (OSError, subprocess.SubprocessError):
+                    continue
+                if target.is_file() and target.stat().st_size > 0:
+                    frames.append(target)
+        except BaseException:
+            shutil.rmtree(output_dir, ignore_errors=True)
+            raise
         if not frames:
             shutil.rmtree(output_dir, ignore_errors=True)
         return frames
+
+    @contextmanager
+    def temporary_frames(
+        self,
+        media_path: str,
+        source_start: float,
+        source_end: float | None,
+    ) -> Iterator[list[Path]]:
+        frames = self.extract_frames(media_path, source_start, source_end)
+        try:
+            yield frames
+        finally:
+            if frames:
+                shutil.rmtree(frames[0].parent, ignore_errors=True)
 
     def rescue(self, context: dict[str, Any], frames: list[Path]) -> dict[str, Any] | None:
         if not self.config.enabled or not frames:
